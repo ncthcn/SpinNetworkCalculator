@@ -451,7 +451,7 @@ def terms_to_formula_string(terms):
     return " + ".join(f"({s})" for s in term_strs)
 
 
-def save_formula_txt(terms, filename):
+def save_formula_txt(terms, filename, formula_string=None):
     """
     Save canonical terms as an evaluate_formula.py-compatible text file.
 
@@ -460,8 +460,23 @@ def save_formula_txt(terms, filename):
         python scripts/evaluate_formula.py "$(grep -v '^#' FILE)"
     or piped:
         python scripts/evaluate_formula.py --formula-file FILE
+
+    Parameters
+    ----------
+    terms : list or None
+        Canonical coefficient terms, as produced by
+        norm_reducer.canonicalise_terms(). Ignored when `formula_string` is
+        given directly (e.g. by Formula.save(), which already has the string
+        cached -- terms is None for a Formula loaded from .txt or built by
+        calculate_probability(), which has no coefficient terms at all).
+    formula_string : str, optional
+        A pre-built formula expression. When given, this is written as-is
+        instead of being (re)derived from `terms` via
+        terms_to_formula_string().
     """
-    formula = terms_to_formula_string(terms)
+    formula = (
+        formula_string if formula_string is not None else terms_to_formula_string(terms)
+    )
     base = filename.replace("\\", "/").split("/")[-1]
     with open(filename, "w") as f:
         f.write(f"# Spin network expression — {base}\n")

@@ -373,11 +373,31 @@ class Formula:
         else:
             self._formula_string = ""  # will be set by load()
 
+        # Determine the free variable names from the formula string itself,
+        # not from free_arg_labels (the graph's ORIGINAL edge labels).
+        #
+        # Bug this fixes: when an edge label is a composite sympy expression
+        # (e.g. "a - n", which happens on reconnected/non-planar transition
+        # graphs), Graph._update_args() records ONE opaque UnitArg named
+        # "a - n" -- but the reduction pipeline works with the expression's
+        # individual atoms, so the printed formula string contains bare
+        # identifiers "a" and "n" separately. free_arg_labels then omits "a"
+        # entirely (it only ever existed inside the composite string), so
+        # evaluate_numeric() had no way to ask the user for it and eval()
+        # later failed with NameError: name 'a' is not defined.
+        #
+        # _extract_free_variables() scans the actual formula string for
+        # identifiers, exactly like Formula._from_string() already does for
+        # loaded formulas, so get_args() always matches what evaluate_numeric()
+        # will actually need to substitute.
+        if self._formula_string:
+            free_names = _extract_free_variables(self._formula_string)
+        else:
+            free_names = sorted(free_arg_labels)
+
         # One UnitArg per free variable, initially holding a sympy.Symbol
-        # sorted() ensures a deterministic order regardless of insertion order
         self._args: List[UnitArg] = [
-            UnitArg(label=name, value=sympy.Symbol(name))
-            for name in sorted(free_arg_labels)
+            UnitArg(label=name, value=sympy.Symbol(name)) for name in free_names
         ]
 
     # ------------------------------------------------------------------
@@ -662,7 +682,13 @@ class Formula:
         if format == "txt":
             from src.LaTeX_rendering import save_formula_txt
 
-            save_formula_txt(self._terms, path)
+            # self._formula_string is always already available (built in
+            # __init__ from terms, or set directly by load()/_from_string()
+            # for formulas with no coefficient terms -- e.g. a probability
+            # Formula from calculate_probability(), or a reloaded .txt one).
+            # Passing it through avoids both the None-terms crash and
+            # needlessly recomputing it from terms a second time.
+            save_formula_txt(self._terms, path, formula_string=self._formula_string)
         else:
             from src.LaTeX_rendering import save_latex_pdf
 

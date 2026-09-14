@@ -16,7 +16,7 @@
 
 import networkx as nx
 from typing import Optional, List
-from api import UnitArg
+from src.api import UnitArg
 
 # -----------------------------------------------------------------------
 # Triangular conditions

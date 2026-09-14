@@ -523,6 +523,65 @@ class TestPipelineEndToEnd:
             assert len(term["coeffs"]) > 0
 
 
+class TestCompositeEdgeLabels:
+    """
+    REGRESSION -- src/api.py Formula.__init__.
+
+    Some graphs (e.g. reconnected/non-planar transition graphs, as produced
+    by the tutorial's hexagonal delta-classical-test.graphml) carry an edge
+    label that is itself a composite sympy expression, such as ``a - n``,
+    rather than a single symbol. Graph._update_args() records ONE opaque
+    UnitArg per such expression, keyed by its *string* ("a - n"), because
+    that is the unit the user assigns on the graph. But the reduction
+    pipeline works with the expression's individual free symbols, so the
+    printed formula string ends up containing the bare identifiers "a" and
+    "n" separately.
+
+    Formula.__init__ used to take its free-variable list straight from the
+    graph's (composite) labels, so "a" was never exposed via
+    formula.get_args() and evaluate_numeric() later crashed with
+    NameError: name 'a' is not defined, deep inside eval().
+
+    Formula.get_args() must instead match exactly the identifiers that
+    appear in formula._formula_string, however they got there.
+    """
+
+    def test_get_args_matches_formula_string_identifiers(self):
+        import sympy
+
+        a, n, x = sympy.symbols("a n x")
+        g = _closed_theta_graph(labels=(n, x, a - n))
+
+        formula = Graph(g).evaluate_symbolic()
+
+        free_labels = {arg.label for arg in formula.get_args()}
+        # Every identifier get_args() promises must actually be an eval()able
+        # name inside the formula string -- not an opaque composite like
+        # "a - n", which is not even a valid Python identifier.
+        for label in free_labels:
+            assert label.isidentifier(), f"not a substitutable name: {label!r}"
+
+        # "a" only ever appears inside the composite label "a - n"; it must
+        # still surface as its own free variable.
+        assert "a" in free_labels
+        assert "n" in free_labels
+
+    def test_evaluate_numeric_does_not_raise_nameerror(self, formula_ev):
+        import sympy
+
+        a, n, x = sympy.symbols("a n x")
+        g = _closed_theta_graph(labels=(n, x, a - n))
+
+        formula = Graph(g).evaluate_symbolic()
+        args = formula.get_args()
+        for arg in args:
+            arg.value = 1.0
+
+        # Must not raise NameError -- every free identifier in the formula
+        # string has to be present in the substitution namespace.
+        formula.evaluate_numeric(args)
+
+
 # --------------------------------------------------------------------------
 # 5. Characterisation of the abs() wrapper
 # --------------------------------------------------------------------------
