@@ -37,7 +37,7 @@ from src.spin_evaluator import (
     _plan_for,
     _resolve_arg,
     _resolve_sum_range,
-    evaluate_terms_numeric,
+    evaluate_terms_numeric_compiled,
     evaluate_terms_numeric_reference,
 )
 from tests.ring_networks import ring_child, ring_parent
@@ -123,7 +123,7 @@ def test_ring_norms_identical_to_reference(ev, n, ring, leg, i, k, c):
     for role, part in ring_probability_parts(n, ring, leg, i, k, c).items():
         if part._terms is None:
             continue
-        assert evaluate_terms_numeric(part._terms, None, ev) == (
+        assert evaluate_terms_numeric_compiled(part._terms, None, ev) == (
             evaluate_terms_numeric_reference(part._terms, None, ev)
         ), role
 
@@ -135,7 +135,7 @@ def test_free_variables_identical_to_reference(ev):
     assert formula._terms
     for a, b in [(0.5, 1.0), (1.0, 1.0), (1.5, 2.0), (1.0, 0.5), (2.0, 2.0)]:
         variables = {"a": a, "b": b}
-        assert evaluate_terms_numeric(formula._terms, variables, ev) == (
+        assert evaluate_terms_numeric_compiled(formula._terms, variables, ev) == (
             evaluate_terms_numeric_reference(formula._terms, variables, ev)
         )
 
@@ -145,7 +145,7 @@ def test_zero_prefactor_skips_the_sum_and_gives_zero(ev):
     network = SpinNetwork(Graph(ring_parent(4, "a", "b")))
     terms = network.evaluate_symbolic()._terms
     variables = {"a": 0.5, "b": 3.0}   # b > 2a + ... : forbidden vertex
-    new = evaluate_terms_numeric(terms, variables, ev)
+    new = evaluate_terms_numeric_compiled(terms, variables, ev)
     assert new == evaluate_terms_numeric_reference(terms, variables, ev) == 0.0
 
 
@@ -172,8 +172,8 @@ def test_plans_do_not_leak_between_formulas(ev):
     t1 = Graph(g1).evaluate_symbolic()._terms
     t2 = Graph(g2).evaluate_symbolic()._terms
     for terms in (t1, t2):
-        assert evaluate_terms_numeric(terms, None, ev) == (
+        assert evaluate_terms_numeric_compiled(terms, None, ev) == (
             evaluate_terms_numeric_reference(terms, None, ev)
         )
-    assert not math.isclose(evaluate_terms_numeric(t1, None, ev),
-                            evaluate_terms_numeric(t2, None, ev))
+    assert not math.isclose(evaluate_terms_numeric_compiled(t1, None, ev),
+                            evaluate_terms_numeric_compiled(t2, None, ev))

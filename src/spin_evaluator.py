@@ -94,6 +94,7 @@ from multiprocessing import Pool, cpu_count
 import os
 import sys
 import time
+import functools
 from functools import lru_cache
 
 # λ(a, b, c): the sign of a vertex flip, for "chirality" coefficients (see
@@ -1745,14 +1746,579 @@ def _plan_for(term):
     return plan
 
 
+# -----------------------------------------------------------------------
+# Tensor-contraction path (variable elimination on numpy tables)
+# -----------------------------------------------------------------------
+#
+# WHY: _TermPlan above is a nested loop. For the 6-variable P2 norm of the
+# delta-classicality scan it visits ~R^6 points (R = size of one F range,
+# ~N..2N), which gives the measured ~X^4.6 cost. But no single factor of
+# that term references more than 4 of the 6 variables. Writing the term as
+#
+#     sum_{F_a..F_f}  T1[F_a,F_c] * T2[F_b] * ... * Tk[F_c,F_d,F_e,F_f]
+#
+# where every factor T is a numpy ARRAY (one axis per F it references), the
+# sum can be done one variable at a time: multiply only the tables that
+# contain that variable, sum its axis out, and put the smaller result back.
+# This is "variable elimination" (Bayesian networks) or "tensor network
+# contraction" (physics); np.einsum does each step. With a good order the
+# largest intermediate table has 4 axes, so the cost is ~R^4 instead of R^6.
+#
+# The ranges of the F-variables become 0/1 "indicator" tables, so the set of
+# summed values is exactly the reference's. The sign coefficient
+# (-1)^round(sum c_i F_i + const) is split into one +-1 vector per variable.
+# Only the summation ORDER changes, so results agree with the reference to
+# rounding (~1e-15 relative), not bit-for-bit.
+#
+# Anything unexpected (a table above the size cap, a non-finite result, a
+# range whose parity varies, a malformed coefficient, an evaluation error on
+# a configuration the loop would never visit) falls back to _TermPlan, which
+# is always correct -- and raises the usual error if the problem is real.
+
+# Largest table (number of entries) a contraction step may create before we
+# fall back to the nested loop. 5e7 float64 entries = 400 MB.
+_CONTRACTION_MAX_ENTRIES = 50_000_000
+
+# How often each path ran; read by tests and scripts/benchmark_contraction.py
+# to check that the fast path was really taken (a silent fallback would
+# still give correct numbers, only slowly).
+CONTRACTION_STATS = {"contracted": 0, "fallback": 0}
+
+
+class _ContractionFallback(Exception):
+    """Internal signal: this term/point must use the nested loop instead."""
+
+
+def _vmax(*args):
+    """max() that works element-wise on numpy arrays (any number of args)."""
+    return functools.reduce(np.maximum, args)
+
+
+def _vmin(*args):
+    """min() that works element-wise on numpy arrays (any number of args)."""
+    return functools.reduce(np.minimum, args)
+
+
+# Range strings use abs/max/min. Python's abs() already works on arrays; the
+# built-in max/min do not (they compare whole arrays), hence _vmax/_vmin.
+_ARRAY_RANGE_GLOBALS = {"__builtins__": {}, "abs": abs, "max": _vmax, "min": _vmin}
+
+
+def elimination_order(scopes, sizes):
+    """
+    Greedy order in which to sum out the variables of a factor product.
+
+    Parameters
+    ----------
+    scopes : list of sets
+        The variables each factor (table) references.
+    sizes : dict
+        Number of values of every variable to eliminate. Its iteration order
+        breaks ties, so the result is deterministic.
+
+    Returns
+    -------
+    (order, peak) : (list of str, int)
+        `order` lists every key of `sizes` once. `peak` is the number of
+        entries of the largest table touched while eliminating in that order
+        (the product of the sizes of the union of the merged scopes).
+
+    At each step it picks the variable whose elimination touches the
+    SMALLEST table ("min-size" heuristic; with equal domain sizes this is
+    the classic min-degree rule). Finding the truly optimal order is
+    NP-hard, but for a handful of variables greedy is what everyone uses.
+    Cost: O(V^2 * F) for V variables and F factors -- negligible here.
+    """
+    scopes = [frozenset(s) for s in scopes]
+    remaining = list(sizes)
+    order, peak = [], 1
+    while remaining:
+        best, best_cost, best_union = None, None, None
+        for var in remaining:
+            union = frozenset().union(*(s for s in scopes if var in s))
+            cost = math.prod(sizes.get(v, 1) for v in union | {var})
+            if best_cost is None or cost < best_cost:
+                best, best_cost, best_union = var, cost, union
+        order.append(best)
+        peak = max(peak, best_cost)
+        remaining.remove(best)
+        # The tables containing `best` are merged into ONE table over the
+        # union of their scopes, minus the variable just summed out.
+        scopes = [s for s in scopes if best not in s] + [best_union - {best}]
+    return order, peak
+
+
+def _compile_arg_array(val):
+    """
+    Like _compile_arg, but the result may be a numpy array: F-variables are
+    bound to arrays, and the (linear) argument expressions then broadcast.
+    Returns (resolve(bound), referenced_names).
+    """
+    if isinstance(val, (int, float)):
+        const = float(val)
+        return (lambda bound: const), frozenset()
+    key = _sanitize_primes(val) if isinstance(val, str) else None
+    code = compile(_sanitize_primes(str(val)), "<spin-arg>", "eval")
+    names = frozenset(code.co_names) | ({key} if key is not None else set())
+
+    def resolve(bound):
+        if key is not None and key in bound:
+            return bound[key]
+        return eval(code, _ARG_GLOBALS, bound)
+
+    return resolve, names
+
+
+def _sign_parts(coeff):
+    """The (factor, argument) pairs of a "sign" coefficient, parsed exactly
+    as _coeff_numeric_value does."""
+    parts = []
+    for coeff_str, val in coeff.get("fixed", {}).get("args", []):
+        if coeff_str == "-":
+            factor = -1.0
+        elif coeff_str in ("+", None):
+            factor = 1.0
+        else:
+            try:
+                factor = float(coeff_str)
+            except (TypeError, ValueError):
+                factor = 1.0
+        parts.append((factor, val))
+    return parts
+
+
+def _triangle_ok(a, b, c):
+    """Element-wise triangle rule on 2j integer arrays: |a-b| <= c <= a+b and
+    a+b+c even (i.e. j_a + j_b + j_c an integer)."""
+    return (np.abs(a - b) <= c) & (c <= a + b) & ((a + b + c) % 2 == 0)
+
+
+class _W6jFunction:
+    """
+    Scalar 6j^power (same as ev.wigner_6j) plus a vectorised shortcut for
+    whole tables: rows violating a triangle rule are 0 without any call.
+    Most entries of a 4-axis table are such rows, so this matters.
+    """
+
+    def __init__(self, power):
+        self.power = power
+
+    def __call__(self, ev, *js):
+        return ev.wigner_6j(*js, self.power)
+
+    def table(self, ev, two_j):
+        """6j^power of every row of the (n, 6) integer 2j array `two_j`."""
+        j1, j2, j3, j4, j5, j6 = two_j.T
+        ok = (
+            _triangle_ok(j1, j2, j3)
+            & _triangle_ok(j4, j5, j3)
+            & _triangle_ok(j1, j5, j6)
+            & _triangle_ok(j4, j2, j6)
+        )
+        out = np.zeros(len(two_j))
+        if not ok.any():
+            return out
+        rows = two_j[ok]
+        if rows.max() > ev.max_two_j:
+            # Let the scalar path raise its usual, explanatory error (the
+            # caller falls back to the loop, which raises only if reached).
+            raise _ContractionFallback
+        distinct, inverse = _unique_rows(rows)
+        values = np.array(
+            [_wig6jj_cached(*row) for row in distinct.tolist()], dtype=float
+        )
+        if self.power != 1:
+            values = np.power(values, self.power)
+        out[ok] = values[inverse]
+        return out
+
+
+def _unique_rows(rows):
+    """
+    np.unique(rows, axis=0, return_inverse=True) for small non-negative
+    integer rows, done by packing each row into ONE int64 key (a mixed-radix
+    number, like the digits of a number in base `base`). Sorting a 1-D int
+    array is several times faster than sorting rows. Falls back to the row
+    version if the key would not fit in 63 bits.
+    """
+    lo = rows.min(axis=0)
+    base = int((rows.max(axis=0) - lo).max()) + 1
+    if base ** rows.shape[1] >= 2**62:
+        distinct, inverse = np.unique(rows, axis=0, return_inverse=True)
+        return distinct, inverse.reshape(-1)
+    shifted = rows - lo
+    key = np.zeros(len(rows), dtype=np.int64)
+    for col in range(rows.shape[1]):
+        key = key * base + shifted[:, col]
+    _, first, inverse = np.unique(key, return_index=True, return_inverse=True)
+    return rows[first], inverse.reshape(-1)
+
+
+def _scalar_coeff_function(coeff):
+    """
+    (argument values, scalar function) for one non-sign coefficient type.
+    The scalar function takes (ev, *floats) and returns the factor's value,
+    using the SAME evaluator calls as _coeff_numeric_value. Returns None for
+    an unknown type (a factor of 1, as in the reference).
+    """
+    typ = coeff.get("type")
+    power = coeff.get("power", 1)
+    if typ == "theta":
+        return list(coeff.get("args", ())), (
+            lambda ev, a, b, c: ev.theta_symbol(a, b, c, power)[1]
+        )
+    if typ == "delta":
+        fixed = coeff.get("fixed", {})
+
+        def delta_value(ev, j):
+            sign_exp, mag = ev.delta_symbol(j, power)
+            return ((-1.0) ** int(round(sign_exp))) * mag
+
+        return [fixed.get("j", fixed.get("J"))], delta_value
+    if typ == "W6j":
+        args = coeff.get("args", ())
+        if not args:
+            fixed = coeff.get("fixed", {})
+            args = tuple(
+                fixed.get(k, fixed.get(k.upper()))
+                for k in ("a", "b", "e", "c", "d", "f")
+            )
+        w6j = _W6jFunction(power)
+        return list(args), w6j
+    if typ == "chirality":
+        fixed = coeff.get("fixed", {})
+        args = [fixed.get("a"), fixed.get("b"), fixed.get("c")]
+        return args, (lambda ev, a, b, c: vertex_phase(a, b, c))
+    return None
+
+
+class _ContractionPlan:
+    """
+    Everything about one canonical term that does not depend on the spin
+    values, prepared once: compiled ranges, and for every coefficient that
+    references an F-variable, its scope and how to fill its table. The
+    spin-dependent work (domains, tables, contraction) is in evaluate().
+
+    `self.loop` is the term's _TermPlan: it provides the constant prefactor
+    and is the fallback. `self.ok` is False when the term has a shape the
+    contraction does not handle; evaluate() then always uses the loop.
+    """
+
+    def __init__(self, coeffs, loop_plan):
+        self.loop = loop_plan
+        self.names = list(loop_plan.names)
+        self.ok = True
+        try:
+            self._prepare(coeffs)
+        except Exception:
+            self.ok = False
+
+    def _prepare(self, coeffs):
+        names = self.names
+        index = {name: i for i, name in enumerate(names)}
+
+        # Ranges: (lo_code, hi_code, scope) or constant (lo, hi).
+        self.ranges = []
+        for c in coeffs:
+            if not (isinstance(c, dict) and c.get("type") == "sum"):
+                continue
+            info = c.get("range2", {})
+            if (
+                info.get("symbolic")
+                and "symbolic_Fmin" in info
+                and "symbolic_Fmax" in info
+            ):
+                lo = compile(_sanitize_primes(info["symbolic_Fmin"]), "<r>", "eval")
+                hi = compile(_sanitize_primes(info["symbolic_Fmax"]), "<r>", "eval")
+                refs = set(lo.co_names) | set(hi.co_names)
+                scope = sorted((n for n in refs if n in index), key=index.get)
+                # A range may only reference variables declared BEFORE it
+                # (they are what the nested loop has bound at that point).
+                if any(index[n] >= len(self.ranges) for n in scope):
+                    raise _ContractionFallback
+                self.ranges.append(("symbolic", lo, hi, scope))
+            else:
+                lo = info.get("Fmin", 0) / 2.0
+                hi = info.get("Fmax", 0) / 2.0
+                self.ranges.append(("constant", lo, hi, []))
+
+        # Factors that reference F-variables (the others are in loop.const_fns).
+        self.factors = []  # (scope, arg resolvers, scalar fn)
+        self.signs = []  # (const parts, {F name: summed integer factor})
+        for c in coeffs:
+            if not isinstance(c, dict) or c.get("type") == "sum":
+                continue
+            refs = _sum_var_names_referenced(c, names)
+            if c.get("type") == "sign":
+                const_parts, per_var = [], {}
+                for factor, val in _sign_parts(c):
+                    resolve, used = _compile_arg_array(val)
+                    used_f = used & index.keys()
+                    if not used_f:
+                        const_parts.append((factor, resolve))
+                    elif isinstance(val, str) and _sanitize_primes(val) in index:
+                        name = _sanitize_primes(val)
+                        per_var[name] = per_var.get(name, 0.0) + factor
+                    else:
+                        raise _ContractionFallback  # F inside an expression
+                if per_var:
+                    self.signs.append((const_parts, per_var))
+                elif refs:
+                    raise _ContractionFallback
+                continue
+            if not refs:
+                continue  # constant: handled by the loop plan's const_fns
+            spec = _scalar_coeff_function(c)
+            if spec is None:
+                continue  # unknown type: factor 1
+            args, fn = spec
+            resolvers, used = [], set()
+            for a in args:
+                resolve, names_in_arg = _compile_arg_array(a)
+                resolvers.append(resolve)
+                used |= names_in_arg & index.keys()
+            if not used <= refs:
+                # An F hidden inside an expression: the reference would
+                # treat this coefficient differently; do not guess.
+                raise _ContractionFallback
+            scope = sorted(refs, key=index.get)
+            self.factors.append((scope, resolvers, fn))
+
+    # -- per spin point ---------------------------------------------------
+
+    def evaluate(self, bound, ev):
+        """Signed value of the term, like _TermPlan.evaluate(bound, ev)."""
+        loop = self.loop
+        const_factor = 1.0
+        for fn in loop.const_fns:
+            const_factor *= fn(bound, ev)
+        if not loop.names:
+            return const_factor
+        if const_factor == 0.0:
+            return 0.0
+        if self.ok:
+            try:
+                total = self._contract(bound, ev)
+                if math.isfinite(total):
+                    CONTRACTION_STATS["contracted"] += 1
+                    return const_factor * total
+            except Exception:
+                pass  # any problem: the nested loop decides
+        CONTRACTION_STATS["fallback"] += 1
+        return const_factor * loop._sum(0, dict(bound), ev)
+
+    @staticmethod
+    def _bind(bound, scope, domains):
+        """
+        A copy of `bound` in which every variable of `scope` is an array
+        shaped for its own axis: the i-th of k variables gets shape
+        (1,..,R_i,..,1). Any expression of them then broadcasts to the full
+        k-axis grid -- like nested loops, but done by numpy in C.
+        """
+        local = dict(bound)
+        k = len(scope)
+        for i, name in enumerate(scope):
+            shape = [1] * k
+            shape[i] = -1
+            local[name] = domains[name].reshape(shape)
+        return local, tuple(len(domains[n]) for n in scope)
+
+    def _domains(self, bound):
+        """
+        Values of every F-variable, plus the 0/1 indicator tables of the
+        ranges that depend on earlier variables.
+
+        Each domain is a step-1 grid lo_min..hi_max over all configurations
+        of the earlier variables; the indicator then keeps, per
+        configuration, exactly the values the nested loop would visit.
+        Returns (domains, indicator factors) or None for an empty sum.
+        """
+        domains, indicators = {}, []
+        for name, (kind, lo, hi, scope) in zip(self.names, self.ranges):
+            if kind == "constant":
+                lo_arr, hi_arr = np.array(lo), np.array(hi)
+                shape = ()
+            else:
+                local, shape = self._bind(bound, scope, domains)
+                lo_arr = np.broadcast_to(
+                    np.asarray(eval(lo, _ARRAY_RANGE_GLOBALS, local), float), shape
+                )
+                hi_arr = np.broadcast_to(
+                    np.asarray(eval(hi, _ARRAY_RANGE_GLOBALS, local), float), shape
+                )
+            valid = lo_arr <= hi_arr + 1e-9
+            if not valid.any():
+                return None  # this sum is empty for every configuration
+            lo_ok, hi_ok = lo_arr[valid], hi_arr[valid]
+            if not (np.isfinite(lo_ok).all() and np.isfinite(hi_ok).all()):
+                raise _ContractionFallback
+            # All valid lower bounds must share one parity (half-integer or
+            # integer), else no single step-1 grid holds all visited values.
+            two_lo = 2.0 * lo_ok
+            if np.abs(two_lo - np.round(two_lo)).max() > 1e-9:
+                raise _ContractionFallback
+            if len(np.unique(np.round(two_lo) % 2)) != 1:
+                raise _ContractionFallback
+            start = lo_ok.min()
+            count = int(math.floor(hi_ok.max() - start + 1e-9)) + 1
+            dom = start + np.arange(count, dtype=float)
+            domains[name] = dom
+            if scope:
+                # Indicator over (scope..., name): lo <= F <= hi, i.e. the
+                # loop "v = lo; while v <= hi + 1e-9: v += 1".
+                f = dom.reshape((1,) * len(shape) + (-1,))
+                lo_b, hi_b = lo_arr[..., None], hi_arr[..., None]
+                table = (f >= lo_b - 1e-9) & (f <= hi_b + 1e-9)
+                indicators.append((list(scope) + [name], table.astype(float)))
+        return domains, indicators
+
+    def _sign_factors(self, bound, domains):
+        """
+        (-1)^round(S), S = const + sum_i c_i F_i, as one +-1 vector per F
+        and a scalar.  Write F_i = F_i[0] + k_i (k_i = 0, 1, 2, ...). With
+        integer c_i, S = S0 + sum_i c_i k_i where S0 = const + sum c_i F_i[0]
+        and the sum is an INTEGER, so
+
+            (-1)^round(S) = (-1)^round(S0) * prod_i (-1)^(c_i k_i)
+
+        exactly. One exception, matching Python's round-half-to-even: if S0
+        ends in .5, round(S) is always the even neighbour, so the factor is
+        +1 everywhere. A non-integer c_i gives a full table instead.
+        """
+        out = []
+        for const_parts, per_var in self.signs:
+            s0 = sum(factor * float(resolve(bound)) for factor, resolve in const_parts)
+            if all(float(c).is_integer() for c in per_var.values()):
+                for name, c in per_var.items():
+                    s0 += c * domains[name][0]
+                    k = np.arange(len(domains[name]))
+                    out.append(([name], np.where((int(c) * k) % 2 == 0, 1.0, -1.0)))
+                if abs(s0 - math.floor(s0) - 0.5) > 1e-9:
+                    out.append(([], np.array((-1.0) ** round(s0))))
+            else:
+                scope = list(per_var)
+                local, shape = self._bind(bound, scope, domains)
+                exponent = s0 + sum(c * local[n] for n, c in per_var.items())
+                exponent = np.broadcast_to(exponent, shape)
+                out.append((scope, np.where(np.round(exponent) % 2 == 0, 1.0, -1.0)))
+        return out
+
+    def _factor_table(self, scope, resolvers, fn, bound, domains, ev):
+        """
+        Fill one coefficient's table. Its argument expressions are evaluated
+        on the whole grid by broadcasting; the expensive symbol itself (6j,
+        theta, ...) is called once per DISTINCT argument row only
+        (np.unique), then scattered back. In a real P2 norm ~285,000 table
+        entries need only ~13,000 distinct 6j symbols.
+        """
+        local, shape = self._bind(bound, scope, domains)
+        columns = [
+            np.broadcast_to(np.asarray(r(local), float), shape).ravel()
+            for r in resolvers
+        ]
+        rows = np.stack(columns, axis=1)
+        two_j = np.rint(2.0 * rows)
+        half_integer = np.abs(2.0 * rows - two_j).max(initial=0.0) <= 1e-9
+        if half_integer and isinstance(fn, _W6jFunction) and fn.power > 0:
+            # power > 0 only: 0^power is then 0, as the scalar path gives.
+            return fn.table(ev, two_j.astype(np.int64)).reshape(shape)
+        if half_integer:
+            distinct, inverse = _unique_rows(two_j.astype(np.int64))
+            distinct = distinct / 2.0
+        else:
+            distinct, inverse = np.unique(rows, axis=0, return_inverse=True)
+        values = np.array([fn(ev, *row) for row in distinct.tolist()], dtype=float)
+        return values[inverse.reshape(-1)].reshape(shape)
+
+    def _contract(self, bound, ev):
+        """Sum of the product of all F-dependent factors over all F's."""
+        result = self._domains(bound)
+        if result is None:
+            return 0.0
+        domains, factors = result
+        factors += self._sign_factors(bound, domains)
+        # A variable in no factor at all still multiplies the sum by its
+        # number of values: give every variable at least a vector of ones.
+        covered = set().union(
+            *(s for s, _ in factors), *(s for s, _, _ in self.factors)
+        )
+        for name in self.names:
+            if name not in covered:
+                factors.append(([name], np.ones(len(domains[name]))))
+
+        sizes = {name: len(domains[name]) for name in self.names}
+        scopes = [s for s, _ in factors] + [s for s, _, _ in self.factors]
+        order, peak = elimination_order(scopes, sizes)
+        if peak > _CONTRACTION_MAX_ENTRIES:
+            raise _ContractionFallback
+
+        for scope, resolvers, fn in self.factors:
+            factors.append(
+                (scope, self._factor_table(scope, resolvers, fn, bound, domains, ev))
+            )
+
+        # Variable elimination. einsum's "sublist" form names axes by
+        # integers: einsum(A, [0, 2], B, [2, 1], [0, 1]) multiplies A and B
+        # and sums axis 2 -- a matrix product. Here: all tables containing
+        # `var`, summed over var's axis.
+        axis_id = {name: i for i, name in enumerate(self.names)}
+        for var in order:
+            touching = [f for f in factors if var in f[0]]
+            factors = [f for f in factors if var not in f[0]]
+            union = sorted(
+                {n for s, _ in touching for n in s} - {var}, key=axis_id.get
+            )
+            operands = []
+            for s, table in touching:
+                operands += [table, [axis_id[n] for n in s]]
+            merged = np.einsum(*operands, [axis_id[n] for n in union], optimize=True)
+            factors.append((union, merged))
+
+        total = 1.0
+        for _, table in factors:
+            total *= float(table)
+        return total
+
+
+_CONTRACTION_CACHE: Dict[int, tuple] = {}
+
+
+def _contraction_plan_for(term):
+    """The cached _ContractionPlan of a canonical term (built on first use)."""
+    entry = _CONTRACTION_CACHE.get(id(term))
+    if entry is not None and entry[0] is term:
+        return entry[1]
+    plan = _ContractionPlan(term.get("coeffs", []), _plan_for(term))
+    if len(_CONTRACTION_CACHE) >= _PLAN_CACHE_MAX:
+        _CONTRACTION_CACHE.clear()
+    _CONTRACTION_CACHE[id(term)] = (term, plan)
+    return plan
+
+
 def evaluate_terms_numeric(terms, variables, ev):
     """
     Evaluate Formula._terms directly, returning the SIGNED total (same
     sign convention as FormulaEvaluator.evaluate() -- abs() is applied by
     the caller, at the api.py boundary, not here).
 
-    Uses the compiled plans above; evaluate_terms_numeric_reference() is the
-    original implementation, kept as the oracle the tests compare against.
+    Uses tensor contraction (_ContractionPlan), which falls back to the
+    nested loop per term when needed. Agrees with
+    evaluate_terms_numeric_reference() to rounding (~1e-15 relative);
+    evaluate_terms_numeric_compiled() is the bit-identical loop.
+    """
+    base_bound = {
+        _sanitize_primes(k): float(v) for k, v in (variables or {}).items()
+    }
+    total = 0.0
+    for term in terms:
+        total += _contraction_plan_for(term).evaluate(dict(base_bound), ev)
+    return total
+
+
+def evaluate_terms_numeric_compiled(terms, variables, ev):
+    """
+    The compiled nested loop (_TermPlan): bit-identical to the reference,
+    ~45x faster than it, but ~R^(number of F's) per term.
     """
     base_bound = {
         _sanitize_primes(k): float(v) for k, v in (variables or {}).items()
