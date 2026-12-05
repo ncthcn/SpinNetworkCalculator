@@ -50,10 +50,20 @@ REPEATS = 5
 
 
 def formula(n_iterations):
-    """One summation of `n_iterations` terms, each with a 6j and a theta."""
+    """One summation of `n_iterations` terms, each with a 6j and a theta.
+
+    F_1 is wrapped with `% 50` before it reaches delta/W6j/theta: the loop
+    still runs n_iterations times (what this benchmark measures), but the
+    spin value fed to wigxjpf stays within MAX_TWO_J regardless of how
+    large n_iterations gets. Without this, F_1 itself was used directly as
+    a spin value up to n_iterations-1 -- e.g. spin ~20,000 at n=20,000,
+    wildly beyond a max_two_j=200 (spin<=100) table. wigner_6j now raises
+    on that instead of silently returning an out-of-table value, which is
+    what surfaced this.
+    """
     return (
         f"Sum('F_1', 0.0, {float(n_iterations - 1)}, lambda F_1: "
-        f"delta(F_1) * W6j(F_1,10,10,10,10,10) * theta(F_1,10,10))"
+        f"delta(F_1 % 50) * W6j(F_1 % 50,10,10,10,10,10) * theta(F_1 % 50,10,10))"
     )
 
 

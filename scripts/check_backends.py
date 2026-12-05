@@ -60,8 +60,14 @@ def main():
     )
     print()
 
-    serial = FormulaEvaluator(max_two_j=200, backend="serial", verbose=False)
-    parallel = FormulaEvaluator(max_two_j=200, backend="multiprocessing", verbose=False)
+    # BIG_SUM sums F_1 up to spin 199 (two_j=398), so max_two_j must cover
+    # that, not just the other fixed legs (spin 10). Before spin_evaluator's
+    # wigner_6j gained an explicit out-of-table bound check, this mismatch
+    # was silently tolerated -- both backends called wig6jj beyond the
+    # table's actual range and happened to agree, which only proved
+    # serial/parallel consistency, not that the numbers were meaningful.
+    serial = FormulaEvaluator(max_two_j=400, backend="serial", verbose=False)
+    parallel = FormulaEvaluator(max_two_j=400, backend="multiprocessing", verbose=False)
     try:
         print(
             f"linear-factor check : {parallel._outer_sum_is_a_linear_factor(BIG_SUM)}"

@@ -17,6 +17,8 @@
 import networkx as nx
 import copy
 
+from .orientation import rotation_from_positions
+
 # -----------------------------------------------------------------------
 # Graph gluing: turn an open spin network into a closed one
 # -----------------------------------------------------------------------
@@ -62,6 +64,10 @@ def glue_open_edges(graph, offset=10):
     open1 = sorted([n for n in G1.nodes if G1.degree[n] == 1], key=str)
     open2 = [f"{n}'" for n in open1]
 
+    # glued_leg[n1] = key of the glued edge that replaced the open leg ending
+    # at n1 (needed below to translate vertex orientations).
+    glued_leg = {}
+
     # Pair each open end in G1 with the corresponding open end in G2.
     for n1, n2 in zip(open1, open2):
         neighbor1 = list(G1.neighbors(n1))[0]
@@ -82,11 +88,44 @@ def glue_open_edges(graph, offset=10):
         # then remove the now-redundant open-end nodes and their stub edges.
         label1 = G1[n1][neighbor1][0]["label"]
 
-        glued.add_edge(neighbor1, neighbor2, label=label1)
+        glued_leg[n1] = glued.add_edge(neighbor1, neighbor2, label=label1)
 
         glued.remove_edge(n1, neighbor1)
         glued.remove_edge(n2, neighbor2)
         glued.remove_node(n1)
         glued.remove_node(n2)
 
+    _attach_rotations(glued, graph, glued_leg)
     return glued
+
+
+# -----------------------------------------------------------------------
+# Vertex orientations of the glued graph
+# -----------------------------------------------------------------------
+#
+# Every internal vertex keeps the cyclic order of its edges from the drawing
+# (orientation.rotation_from_positions). Every vertex of the bra copy gets the
+# REVERSED order, because the bra is the mirror image of the ket. The result
+# is stored as node attribute "rotation": a counter-clockwise list of darts
+# (vertex, neighbour, key) of the GLUED graph, one per half-edge.
+#
+# Only ribbon_reducer.py reads it, for glued graphs that are not planar; the
+# planar reduction does not need it (a planar network's value does not depend
+# on which planar embedding is used).
+def _attach_rotations(glued, graph, glued_leg):
+    for n in graph.nodes:
+        bra = f"{n}'"
+        if graph.degree[n] < 2 or n not in glued or bra not in glued:
+            continue  # open ends were removed; nothing to orient
+        ket_darts, bra_darts = [], []
+        for _, m, key in rotation_from_positions(graph, n):
+            if m in glued_leg:
+                # This half-edge was an open leg: it is now the glued edge
+                # running from n to its own mirror copy n'.
+                ket_darts.append((n, bra, glued_leg[m]))
+                bra_darts.append((bra, n, glued_leg[m]))
+            else:
+                ket_darts.append((n, m, key))
+                bra_darts.append((bra, f"{m}'", key))
+        glued.nodes[n]["rotation"] = ket_darts
+        glued.nodes[bra]["rotation"] = bra_darts[::-1]

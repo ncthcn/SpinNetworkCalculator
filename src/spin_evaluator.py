@@ -39,6 +39,23 @@ EDUCATIONAL OVERVIEW:
    very end, by Formula.evaluate_numeric() in src/api.py, immediately before
    the norm is returned to the caller.
 
+   THETA INSIDE A FORMULA IS A MAGNITUDE: theta_symbol() below returns the
+   signed value θ(j,k,l) of a whole theta network, but a {"type": "theta"}
+   coefficient inside a formula (and the theta() function of formula
+   strings) means the MAGNITUDE |Θ(j,k,l)|^p, for every power p. Two
+   reasons:
+     - expand_6j_symbolic() (norm_reducer.py) emits Θ^(±1/2) factors that
+       stand for square roots of magnitudes; (-1)^(p(j+k+l)) is not a
+       meaningful sign for p = ±1/2.
+     - canonicalise_terms() merges every Θ(j,k,l) into one factor by adding
+       powers, mixing whole thetas (signed) with those square roots
+       (unsigned). After merging, the power alone cannot tell how much of
+       the sign belongs -- merging used to delete the (-1)^(j+k+l) of whole
+       thetas, which made F-sums add terms with the wrong relative sign.
+   So every reduction that produces a whole theta also emits an explicit
+   (-1)^(j+k+l) sign coefficient (graph_reducer.build_theta_sign_coeff);
+   signs merge safely because they add in the exponent.
+
 2. WHY WIGXJPF:
    - Uses prime factorization to avoid overflow
    - Handles half-integer spins (stored as 2*j)
@@ -79,6 +96,10 @@ import sys
 import time
 from functools import lru_cache
 
+# λ(a, b, c): the sign of a vertex flip, for "chirality" coefficients (see
+# graph_reducer.build_chirality_coeff).
+from .orientation import vertex_phase
+
 
 # Cached factorial for performance optimization
 @lru_cache(maxsize=512)
@@ -90,6 +111,77 @@ def cached_factorial(n: int) -> int:
     so factorials up to ~60! are needed. Caching gives massive speedup.
     """
     return math.factorial(n)
+
+
+# The three functions below are cached at MODULE level, not as methods, and
+# take only their mathematical arguments (never `self`). Their results
+# depend only on those arguments -- theta/delta are pure Python, and a 6j
+# value is a pure function of its six 2*j's, independent of which
+# evaluator/table computed it (as long as the table covers it, which
+# wigner_6j checks before ever reaching the cache). Caching on `self` would
+# key every entry to one evaluator instance and keep it alive as long as
+# the cache holds a reference to it; caching on the bare arguments instead
+# lets identical (j1..j6)/(j,k,l)/(j) lookups hit across every evaluator
+# and every summation term that repeats them -- which happens constantly
+# across an F-variable sum and across evaluate_batch() calls.
+@lru_cache(maxsize=2**20)
+def _wig6jj_cached(two_j1, two_j2, two_j3, two_j4, two_j5, two_j6):
+    return wig.wig6jj(two_j1, two_j2, two_j3, two_j4, two_j5, two_j6)
+
+
+@lru_cache(maxsize=2**18)
+def _theta_symbol_cached(j1, j2, j3, power):
+    # Check triangular inequality - if violated, theta = 0
+    if not (abs(j1 - j2) <= j3 <= j1 + j2):
+        return (0.0, 0.0)
+
+    # The triangle inequality is necessary but NOT sufficient: the three
+    # factorial arguments below (j1+j2-j3, j1-j2+j3, -j1+j2+j3) must be
+    # non-negative INTEGERS, which requires j1+j2+j3 itself to be an
+    # integer -- e.g. (j1,j2,j3)=(0.5,1.0,1.0) passes the inequality above
+    # (sum=2.5) but is not a physically valid triangle. Without this check,
+    # `int(...)` below silently TRUNCATES a non-integer factorial argument
+    # instead of raising or recognising the triangle as invalid, producing
+    # a wrong nonzero value rather than the correct theta=0. This mirrors
+    # utils.vertex_satisfies_triangular_conditions's separate integer-sum
+    # check on the same underlying rule.
+    total = j1 + j2 + j3
+    if abs(total - round(total)) > 1e-9:
+        return (0.0, 0.0)
+
+    sign_exponent = total * power
+
+    # For large spins, use log-gamma to avoid overflow
+    # factorial(~170) starts overflowing Python floats
+    max_spin = max(j1, j2, j3)
+    if max_spin > 50:
+        from scipy.special import gammaln
+
+        log_num = gammaln(j1 + j2 + j3 + 2)
+        log_denom = (
+            gammaln(j1 + j2 - j3 + 1)
+            + gammaln(j1 - j2 + j3 + 1)
+            + gammaln(-j1 + j2 + j3 + 1)
+        )
+        log_theta = log_num - log_denom
+        magnitude = math.exp(power * log_theta)
+    else:
+        numerator = cached_factorial(int(j1 + j2 + j3 + 1))
+        denom1 = cached_factorial(int(j1 + j2 - j3))
+        denom2 = cached_factorial(int(j1 - j2 + j3))
+        denom3 = cached_factorial(int(-j1 + j2 + j3))
+        theta_magnitude = numerator / (denom1 * denom2 * denom3)
+        magnitude = math.pow(theta_magnitude, power)
+
+    return (sign_exponent, magnitude)
+
+
+@lru_cache(maxsize=2**18)
+def _delta_symbol_cached(j, power):
+    dimension = 2 * j + 1
+    sign_exponent = 2 * j * power
+    magnitude = math.pow(dimension, power)
+    return (sign_exponent, magnitude)
 
 
 class SpinNetworkEvaluator:
@@ -276,55 +368,12 @@ class SpinNetworkEvaluator:
         NUMERICAL STABILITY:
             For large spins (j > 100), uses log-gamma to avoid overflow.
         """
-        # Work with actual j values (not 2*j)
-        j = j1 if isinstance(j1, (int, float)) else float(j1)
-        k = j2 if isinstance(j2, (int, float)) else float(j2)
-        j3v = j3 if isinstance(j3, (int, float)) else float(j3)
-
-        # Check triangular inequality - if violated, theta = 0
-        if not (abs(j - k) <= j3v <= j + k):
-            return (
-                0.0,
-                0.0,
-            )  # (sign_exponent, magnitude) - magnitude 0 means result is 0
-
-        # Sign exponent: (j+k+l) * power
-        sign_exponent = (j + k + j3v) * power
-
-        # For large spins, use log-gamma to avoid overflow
-        # factorial(~170) starts overflowing Python floats
-        max_spin = max(j, k, j3v)
-        if max_spin > 50:
-            from scipy.special import gammaln
-
-            # Compute in log space to avoid overflow
-            log_num = gammaln(j + k + j3v + 2)
-            log_denom = (
-                gammaln(j + k - j3v + 1)
-                + gammaln(j - k + j3v + 1)
-                + gammaln(-j + k + j3v + 1)
-            )
-
-            # log(|θ|) = log_num - log_denom (magnitude only, no sign)
-            log_theta = log_num - log_denom
-
-            # Apply power to magnitude: |θ|^p = exp(p × log(|θ|))
-            magnitude = math.exp(power * log_theta)
-        else:
-            # For small spins, use cached factorials (faster)
-            numerator = cached_factorial(int(j + k + j3v + 1))
-            denom1 = cached_factorial(int(j + k - j3v))
-            denom2 = cached_factorial(int(j - k + j3v))
-            denom3 = cached_factorial(int(-j + k + j3v))
-
-            # |θ(j,k,l)| = numerator / (denom1 × denom2 × denom3)
-            theta_magnitude = numerator / (denom1 * denom2 * denom3)
-
-            # Apply power to magnitude
-            magnitude = math.pow(theta_magnitude, power)
-
-        # Return (sign_exponent, magnitude) tuple for combining with other terms
-        return (sign_exponent, magnitude)
+        # Delegate to the module-level cached implementation (see its
+        # definition near cached_factorial) -- identical (j1,j2,j3,power)
+        # tuples recur constantly across a summation and across
+        # evaluate_batch() calls, so this is a straight cache lookup on
+        # every repeat instead of redoing the factorial/gammaln work.
+        return _theta_symbol_cached(float(j1), float(j2), float(j3), float(power))
 
     def delta_symbol(self, j, power=1.0):
         """
@@ -346,17 +395,7 @@ class SpinNetworkEvaluator:
         NUMERICAL STABILITY:
             Simple formula, no overflow issues even for large j.
         """
-        # Work with actual j value (not 2*j)
-        j_val = j if isinstance(j, (int, float)) else float(j)
-
-        dimension = 2 * j_val + 1
-        # Sign exponent: 2j * power
-        sign_exponent = 2 * j_val * power
-
-        # Apply power to magnitude only
-        magnitude = math.pow(dimension, power)
-
-        return (sign_exponent, magnitude)
+        return _delta_symbol_cached(float(j), float(power))
 
     def theta_symbol_vectorized(self, j1_arr, j2_arr, j3_arr, power=1.0):
         """
@@ -379,8 +418,15 @@ class SpinNetworkEvaluator:
         j2_arr = np.asarray(j2_arr, dtype=float)
         j3_arr = np.asarray(j3_arr, dtype=float)
 
-        # Check triangular inequality
-        valid = (np.abs(j1_arr - j2_arr) <= j3_arr) & (j3_arr <= j1_arr + j2_arr)
+        # Check triangular inequality AND integer-sum parity (necessary but
+        # not sufficient on its own -- see _theta_symbol_cached's comment
+        # on the same check for why both are required).
+        total = j1_arr + j2_arr + j3_arr
+        valid = (
+            (np.abs(j1_arr - j2_arr) <= j3_arr)
+            & (j3_arr <= j1_arr + j2_arr)
+            & (np.abs(total - np.round(total)) <= 1e-9)
+        )
 
         # Initialize result array
         result = np.zeros_like(j1_arr, dtype=float)
@@ -474,16 +520,34 @@ class SpinNetworkEvaluator:
             wigxjpf returns 0 automatically if triangle conditions aren't met.
             No need to check explicitly.
         """
-        two_j1 = self.convert_to_two_j(j1)
-        two_j2 = self.convert_to_two_j(j2)
-        two_j3 = self.convert_to_two_j(j3)
-        two_j4 = self.convert_to_two_j(j4)
-        two_j5 = self.convert_to_two_j(j5)
-        two_j6 = self.convert_to_two_j(j6)
+        two_js = (
+            self.convert_to_two_j(j1),
+            self.convert_to_two_j(j2),
+            self.convert_to_two_j(j3),
+            self.convert_to_two_j(j4),
+            self.convert_to_two_j(j5),
+            self.convert_to_two_j(j6),
+        )
 
-        # Call wigxjpf's 6j function
+        # wigxjpf's tables only cover 2*j up to self.max_two_j (set at
+        # construction). Calling wig6jj beyond that is undefined behaviour
+        # in the C library -- it does NOT raise, so without this check a
+        # spin exceeding the table would silently return a wrong number
+        # instead of a clear, actionable error.
+        too_large = [tj for tj in two_js if tj > self.max_two_j]
+        if too_large:
+            raise ValueError(
+                f"wigner_6j argument(s) {too_large} (2*j) exceed the "
+                f"wigxjpf table size max_two_j={self.max_two_j}. "
+                f"Recreate the evaluator/Formula.evaluate_numeric(...) with "
+                f"a larger max_two_j (it must cover not just your input "
+                f"spins but the largest intermediate/recoupled spin, which "
+                f"can be as large as the sum of two adjacent input spins)."
+            )
+
+        # Call wigxjpf's 6j function (cached: see _wig6jj_cached above)
         # Arguments are all 2*j values (integers)
-        value = wig.wig6jj(two_j1, two_j2, two_j3, two_j4, two_j5, two_j6)
+        value = _wig6jj_cached(*two_js)
 
         # Apply power if needed
         if power != 1.0:
@@ -774,8 +838,20 @@ class SpinNetworkEvaluator:
             j2 = substitutions.get(j2, j2) if isinstance(j2, str) else j2
             j3 = substitutions.get(j3, j3) if isinstance(j3, str) else j3
 
-            # Returns (sign_exponent, magnitude) tuple
-            return self.theta_symbol(j1, j2, j3, power)
+            # A formula's theta coefficient is the magnitude |Θ|^power: its
+            # sign, when it has one, is a separate sign coefficient (see the
+            # module docstring). Hence sign exponent 0.
+            _sign_exp, magnitude = self.theta_symbol(j1, j2, j3, power)
+            return (0.0, magnitude)
+
+        elif typ == "chirality":
+            # λ(a, b, c) = ±1, the sign of a vertex flip (ribbon_reducer.py).
+            fixed = coeff.get("fixed", {})
+            labels = [fixed.get(k) for k in ("a", "b", "c")]
+            labels = [
+                substitutions.get(x, x) if isinstance(x, str) else x for x in labels
+            ]
+            return (0.0, vertex_phase(*(float(x) for x in labels)))
 
         elif typ == "delta":
             fixed = coeff.get("fixed", {})
@@ -1032,6 +1108,677 @@ def _sanitize_primes(formula: str) -> str:
     return "".join(result)
 
 
+# -----------------------------------------------------------------------
+# Terms-based fast path
+# -----------------------------------------------------------------------
+#
+# WHY THIS EXISTS: FormulaEvaluator.evaluate() (below) works by building one
+# big Python EXPRESSION STRING (terms_to_formula_string) with a Sum(...) for
+# every F-variable nested inside the next, then eval()-ing it. That nesting
+# is a chain of Python closures: for N summed F-variables each ranging over
+# ~R values, the innermost closure body runs R^N times, and *every* factor
+# that appears there -- even one that only actually depends on the
+# OUTERMOST F-variable -- gets recomputed on all R^N combinations, because
+# the string-building step (terms_to_formula_string) only sorts factors
+# into "depends on some sum variable" vs "depends on none"; it does not
+# distinguish *which* sum variable(s) a factor depends on.
+#
+# The functions below instead work directly from Formula._terms (the
+# typed coefficient-dict list norm_reducer.canonicalise_terms() produces,
+# before it is ever flattened into a string) and evaluate each canonical
+# term by SUMMATION FACTORING / VARIABLE ELIMINATION: a coefficient is
+# multiplied in at the level of the LAST (innermost, by F-move order)
+# summed variable it actually references, not necessarily the innermost
+# variable of the whole term. A 6j symbol touching only F_1 in a term
+# summed over F_1 and F_2 is then computed once per F_1 value (R times)
+# instead of once per (F_1, F_2) pair (R^2 times) -- and if that factor
+# happens to be zero (a violated triangle inequality), the entire F_2
+# sub-sum for that F_1 is skipped rather than evaluated and discarded.
+#
+# This is only available when Formula._terms is not None, i.e. not for a
+# Formula loaded from a saved .txt file (see Formula.load(): the text
+# format stores only the already-flattened expression string, so a loaded
+# Formula falls back to FormulaEvaluator.evaluate() as before -- still
+# correct, just without this speedup). Re-saving from a Formula that still
+# has its terms (via .save(..., "txt") right after evaluate_symbolic())
+# does not change this: the terms are simply not part of the .txt format.
+#
+# See Formula.evaluate_numeric()/evaluate_batch() in api.py for where this
+# is selected over the string path.
+
+
+def _sum_var_names_referenced(coeff, sum_var_names):
+    """
+    Return the SET of sum_var_names that coefficient `coeff` references.
+
+    This mirrors LaTeX_rendering._coeff_depends_on_vars() /
+    norm_reducer.canonicalise_terms.contains_summed_var(), which both only
+    ask a yes/no question ("does this touch ANY summed variable?"). Here we
+    need the full set, because a coefficient must be multiplied in at the
+    level of the LAST summed variable it depends on -- not simply "inside
+    the sum" or "outside the sum".
+    """
+    var_set = set(sum_var_names)
+    found = set()
+
+    def scan(val):
+        if isinstance(val, str):
+            if val in var_set:
+                found.add(val)
+        elif isinstance(val, (list, tuple)):
+            for item in val:
+                scan(item)
+
+    for a in coeff.get("args", ()):
+        scan(a)
+    for v in coeff.get("fixed", {}).values():
+        scan(v)
+
+    return found
+
+
+def _resolve_arg(val, bound):
+    """Resolve one coefficient argument (a number, or a variable name
+    string, or a live sympy expression) to a float using the current
+    bindings (free network arguments plus any already-bound outer summed
+    variables)."""
+    if isinstance(val, (int, float)):
+        return float(val)
+    if isinstance(val, str):
+        key = _sanitize_primes(val)
+        if key in bound:
+            return bound[key]
+        # Not a bare identifier already in `bound`: fall through to the
+        # expression path below, in case it's a compound string.
+    # A composite edge label (e.g. "a - n" on a reconnected/non-planar
+    # transition graph -- see Formula.__init__'s note on composite edge
+    # labels) arrives here either as that Python-source STRING or as a
+    # live, still-symbolic sympy expression object -- either way str()
+    # recovers exactly the source terms_to_formula_string would have
+    # embedded verbatim into the whole-formula string, so eval()-ing it
+    # against `bound` reproduces the same substitution the old
+    # whole-formula eval() did, just for one argument instead of the
+    # entire formula.
+    try:
+        return float(eval(_sanitize_primes(str(val)), {"__builtins__": {}}, bound))
+    except Exception as e:
+        raise ValueError(
+            f"Unbound variable or unresolvable expression '{val}' while "
+            f"evaluating a spin network formula. Assign it via "
+            f"Formula.set_args(...) or pass it to "
+            f"evaluate_numeric()/evaluate_batch()."
+        ) from e
+
+
+def _coeff_numeric_value(coeff, bound, ev):
+    """
+    Compute one canonical coefficient's SIGNED numeric value directly --
+    the terms-based-path equivalent of LaTeX_rendering._coeff_to_formula_str
+    followed by eval(), but without ever building or parsing a string.
+
+    `ev` is a SpinNetworkEvaluator (already table-initialised); `bound`
+    maps every variable name this coefficient could reference (free
+    network arguments and, for an "after-sum" coefficient, the currently
+    bound outer F-variables) to its numeric spin value.
+    """
+    typ = coeff.get("type")
+
+    if typ == "sign_value":
+        return float(coeff.get("value", 1))
+
+    if typ == "sign":
+        exponent = 0.0
+        for coeff_str, val in coeff.get("fixed", {}).get("args", []):
+            if coeff_str == "-":
+                factor = -1.0
+            elif coeff_str in ("+", None):
+                factor = 1.0
+            else:
+                try:
+                    factor = float(coeff_str)
+                except (TypeError, ValueError):
+                    factor = 1.0
+            exponent += factor * _resolve_arg(val, bound)
+        return (-1.0) ** round(exponent)
+
+    if typ == "theta":
+        # Magnitude only: a whole theta's (-1)^(a+b+c) is carried by its own
+        # sign coefficient (see the module docstring).
+        a, b, c = coeff.get("args", ())
+        power = coeff.get("power", 1)
+        _sign_exp, mag = ev.theta_symbol(
+            _resolve_arg(a, bound),
+            _resolve_arg(b, bound),
+            _resolve_arg(c, bound),
+            power,
+        )
+        return mag
+
+    if typ == "delta":
+        fixed = coeff.get("fixed", {})
+        j = fixed.get("j", fixed.get("J"))
+        power = coeff.get("power", 1)
+        sign_exp, mag = ev.delta_symbol(_resolve_arg(j, bound), power)
+        return ((-1.0) ** int(round(sign_exp))) * mag
+
+    if typ == "W6j":
+        args = coeff.get("args", ())
+        if not args:
+            fixed = coeff.get("fixed", {})
+            args = (
+                fixed.get("a", fixed.get("A")),
+                fixed.get("b", fixed.get("B")),
+                fixed.get("e", fixed.get("E")),
+                fixed.get("c", fixed.get("C")),
+                fixed.get("d", fixed.get("D")),
+                fixed.get("f", fixed.get("F")),
+            )
+        power = coeff.get("power", 1)
+        resolved = [_resolve_arg(a, bound) for a in args]
+        return ev.wigner_6j(*resolved, power)
+
+    if typ == "chirality":
+        # λ(a, b, c) = ±1, the sign of a vertex flip (ribbon_reducer.py).
+        fixed = coeff.get("fixed", {})
+        return vertex_phase(
+            _resolve_arg(fixed.get("a"), bound),
+            _resolve_arg(fixed.get("b"), bound),
+            _resolve_arg(fixed.get("c"), bound),
+        )
+
+    # Unknown/no-op coefficient type: contributes a factor of 1, matching
+    # _coeff_to_formula_str's fallback.
+    return 1.0
+
+
+def _resolve_sum_range(range_info, bound):
+    """Return (lo, hi) in ordinary spin units for one F-variable's Sum,
+    given the currently bound outer variables -- the numeric equivalent of
+    the (fmin_expr, fmax_expr) strings terms_to_formula_string builds."""
+    if (
+        range_info.get("symbolic")
+        and "symbolic_Fmin" in range_info
+        and "symbolic_Fmax" in range_info
+    ):
+        ns = {"__builtins__": {}, "abs": abs, "max": max, "min": min}
+        lo = float(eval(_sanitize_primes(range_info["symbolic_Fmin"]), ns, bound))
+        hi = float(eval(_sanitize_primes(range_info["symbolic_Fmax"]), ns, bound))
+    else:
+        lo = range_info.get("Fmin", 0) / 2.0
+        hi = range_info.get("Fmax", 0) / 2.0
+    return lo, hi
+
+
+def _sum_over(level, sum_vars, ready_at, invariant_suffix, bound, ev):
+    """
+    Recursively sum sum_vars[level:], multiplying in each coefficient in
+    ready_at[level] exactly when its summed variable becomes bound.
+
+    `bound` is mutated in place as we descend (bound[name] = v) and shared
+    across the whole recursive walk: this is safe because the walk is
+    depth-first and single-threaded, so a variable's binding is always
+    exactly "the value of the branch we are currently inside" -- the same
+    guarantee a closure capturing its loop variable gave in the old
+    nested-Sum() string, just via a dict instead of nested functions.
+
+    invariant_suffix[level] is True when NOTHING from level+1 onward (no
+    coefficient, no later range) references sum_vars[level]'s name -- i.e.
+    the entire level+1.. sub-sum's VALUE cannot change as this level's
+    loop advances. Two completely independent F-moves in different parts
+    of a large graph are exactly this case: without this, the inner
+    sub-sum would be recomputed in full for every value of the outer
+    variable (still cheap per call thanks to the wig6jj/theta/delta
+    caches, but still R times the Python-level loop overhead for no
+    reason). With it, the inner sub-sum is computed once and reused.
+    """
+    name, range_info = sum_vars[level]
+    lo, hi = _resolve_sum_range(range_info, bound)
+    has_inner = level + 1 < len(sum_vars)
+    cache_this_level = has_inner and invariant_suffix[level]
+    cached_inner = None
+    inner_cached = False
+
+    total = 0.0
+    v = lo
+    while v <= hi + 1e-9:
+        bound[name] = v
+        factor = 1.0
+        for coeff in ready_at[level]:
+            factor *= _coeff_numeric_value(coeff, bound, ev)
+        # A zero factor here makes the whole branch zero regardless of the
+        # remaining (possibly much larger) inner sum -- skip computing it.
+        if factor != 0.0:
+            if has_inner:
+                if cache_this_level and inner_cached:
+                    inner = cached_inner
+                else:
+                    inner = _sum_over(
+                        level + 1, sum_vars, ready_at, invariant_suffix, bound, ev
+                    )
+                    if cache_this_level:
+                        cached_inner, inner_cached = inner, True
+                factor *= inner
+            total += factor
+        v += 1.0
+    return total
+
+
+def _eval_term_numeric(coeffs, bound, ev):
+    """Evaluate one canonical term (a list of coefficient dicts) to a
+    signed float, factoring out every coefficient that does not depend on
+    the innermost summed variable it could otherwise be trapped under."""
+    sum_vars = []  # [(name, range_info), ...] in F-move (declaration) order
+    other_coeffs = []
+    for c in coeffs:
+        if not isinstance(c, dict):
+            continue
+        if c.get("type") == "sum":
+            sum_vars.append((c["index"], c.get("range2", {})))
+        else:
+            other_coeffs.append(c)
+
+    sum_var_names = [name for name, _ in sum_vars]
+
+    const_factor = 1.0
+    dependent = []  # (coeff, set of sum-var names it references)
+    for c in other_coeffs:
+        refs = _sum_var_names_referenced(c, sum_var_names)
+        if refs:
+            dependent.append((c, refs))
+        else:
+            const_factor *= _coeff_numeric_value(c, bound, ev)
+
+    if not sum_vars:
+        return const_factor
+
+    # ready_at[k]: coefficients whose full dependency set becomes bound
+    # exactly when sum_vars[k] is bound (i.e. sum_vars[k] is the LAST -- by
+    # declaration order -- variable any of them reference). Declaration
+    # order matches F-move order, which is also the only order in which a
+    # later variable's range can validly reference an earlier one, so this
+    # is always well-defined.
+    ready_at = [[] for _ in sum_vars]
+    last_index_of = {}
+    for coeff, refs in dependent:
+        last_index = max(sum_var_names.index(r) for r in refs)
+        ready_at[last_index].append(coeff)
+        last_index_of[id(coeff)] = last_index
+
+    # invariant_suffix[level]: does ANYTHING placed after this level (a
+    # coefficient in ready_at[level+1:], or a later range's depends_on)
+    # reference sum_var_names[level]? This relies on range depends_on
+    # lists being an accurate, direct account of what a range expression
+    # references -- true here because utils.f_range_with_symbolic and
+    # utils.merge_f_ranges always build depends_on and the matching
+    # symbolic_Fmin/Fmax expression together, from the same labels.
+    n = len(sum_vars)
+    invariant_suffix = [False] * n
+    for level in range(n):
+        name = sum_var_names[level]
+        used_later = any(
+            name in refs and last_index_of[id(coeff)] > level
+            for coeff, refs in dependent
+        )
+        if not used_later:
+            used_later = any(
+                name in sum_vars[later][1].get("depends_on", [])
+                for later in range(level + 1, n)
+            )
+        invariant_suffix[level] = not used_later
+
+    return const_factor * _sum_over(0, sum_vars, ready_at, invariant_suffix, bound, ev)
+
+
+# -----------------------------------------------------------------------
+# Compiled terms path ("compile once, run many")
+# -----------------------------------------------------------------------
+#
+# WHY: profiling a real 6-F-variable norm (X = 8) showed 96% of the run time
+# inside _resolve_arg(): for EVERY argument of EVERY coefficient at EVERY
+# iteration of the summation it rebuilt the string of a sympy expression
+# (str(val)), sanitised it and eval()-ed it. The 6j symbols themselves --
+# the actual physics -- were about 1% (only ~5,000 distinct symbols for
+# ~85,000 evaluations, all cached).
+#
+# The summation ALGORITHM below is unchanged and performs the same floating-
+# point operations in the same order, so results are bit-for-bit identical
+# to the reference implementation above (the tests assert exact equality).
+# What changes is that each argument is turned into a ready-to-run function
+# ONCE per term (_compile_arg), and a term's whole summation structure --
+# which coefficient is multiplied in at which level, which sub-sums are
+# invariant, the compiled ranges -- is built ONCE (_TermPlan) and then
+# reused for every grid point.
+#
+# C++ analogy: parsing an expression string inside the inner loop versus
+# parsing it once into a lambda before the loop.
+
+_ARG_GLOBALS = {"__builtins__": {}}
+_RANGE_GLOBALS = {"__builtins__": {}, "abs": abs, "max": max, "min": min}
+
+
+def _unresolvable(val, exc):
+    """The error _resolve_arg raises for an argument it cannot evaluate."""
+    return ValueError(
+        f"Unbound variable or unresolvable expression '{val}' while "
+        f"evaluating a spin network formula. Assign it via "
+        f"Formula.set_args(...) or pass it to "
+        f"evaluate_numeric()/evaluate_batch()."
+    )
+
+
+def _compile_arg(val):
+    """
+    Return resolve(bound) -> float, equivalent to _resolve_arg(val, bound)
+    but with the parsing done once, here.
+
+    Same three cases as _resolve_arg: a number (constant), a string that is
+    directly a key of `bound` (dict lookup), or an expression (compiled to a
+    code object; sympy objects are converted to source text ONCE).
+    """
+    if isinstance(val, (int, float)):
+        const = float(val)
+        return lambda bound: const
+
+    key = _sanitize_primes(val) if isinstance(val, str) else None
+    source = _sanitize_primes(str(val))
+    try:
+        code = compile(source, "<spin-arg>", "eval")
+    except SyntaxError:
+        code = None  # evaluation will raise the usual ValueError below
+
+    def evaluate_expression(bound):
+        try:
+            return float(eval(code, _ARG_GLOBALS, bound))
+        except Exception as exc:
+            raise _unresolvable(val, exc) from exc
+
+    if key is None:
+        return evaluate_expression
+
+    def resolve(bound):
+        # A string may itself be a variable name (including a composite
+        # label such as "a - n" registered as ONE variable): look it up
+        # first, exactly like _resolve_arg does.
+        if key in bound:
+            return bound[key]
+        return evaluate_expression(bound)
+
+    return resolve
+
+
+def _compile_range(range_info):
+    """Return range(bound) -> (lo, hi), equivalent to _resolve_sum_range."""
+    if (
+        range_info.get("symbolic")
+        and "symbolic_Fmin" in range_info
+        and "symbolic_Fmax" in range_info
+    ):
+        lo_code = compile(
+            _sanitize_primes(range_info["symbolic_Fmin"]), "<spin-range>", "eval"
+        )
+        hi_code = compile(
+            _sanitize_primes(range_info["symbolic_Fmax"]), "<spin-range>", "eval"
+        )
+
+        def symbolic_range(bound):
+            return (
+                float(eval(lo_code, _RANGE_GLOBALS, bound)),
+                float(eval(hi_code, _RANGE_GLOBALS, bound)),
+            )
+
+        return symbolic_range
+
+    lo = range_info.get("Fmin", 0) / 2.0
+    hi = range_info.get("Fmax", 0) / 2.0
+    return lambda bound: (lo, hi)
+
+
+def _compile_coeff(coeff):
+    """
+    Return value(bound, ev) -> float, equivalent to
+    _coeff_numeric_value(coeff, bound, ev) with every argument pre-compiled.
+
+    A coefficient that cannot be compiled (malformed record) falls back to
+    the reference function, which then raises its usual error -- and only
+    if that coefficient is actually reached, as before.
+    """
+    typ = coeff.get("type")
+    try:
+        if typ == "sign_value":
+            const = float(coeff.get("value", 1))
+            return lambda bound, ev: const
+
+        if typ == "sign":
+            parts = []
+            for coeff_str, val in coeff.get("fixed", {}).get("args", []):
+                if coeff_str == "-":
+                    factor = -1.0
+                elif coeff_str in ("+", None):
+                    factor = 1.0
+                else:
+                    try:
+                        factor = float(coeff_str)
+                    except (TypeError, ValueError):
+                        factor = 1.0
+                parts.append((factor, _compile_arg(val)))
+
+            def sign_value(bound, ev):
+                exponent = 0.0
+                for factor, resolve in parts:
+                    exponent += factor * resolve(bound)
+                return (-1.0) ** round(exponent)
+
+            return sign_value
+
+        if typ == "theta":
+            a, b, c = coeff.get("args", ())
+            ra, rb, rc = _compile_arg(a), _compile_arg(b), _compile_arg(c)
+            power = coeff.get("power", 1)
+
+            def theta_value(bound, ev):
+                # Magnitude only: the sign lives in its own sign coefficient.
+                return ev.theta_symbol(ra(bound), rb(bound), rc(bound), power)[1]
+
+            return theta_value
+
+        if typ == "delta":
+            fixed = coeff.get("fixed", {})
+            rj = _compile_arg(fixed.get("j", fixed.get("J")))
+            power = coeff.get("power", 1)
+
+            def delta_value(bound, ev):
+                sign_exp, mag = ev.delta_symbol(rj(bound), power)
+                return ((-1.0) ** int(round(sign_exp))) * mag
+
+            return delta_value
+
+        if typ == "W6j":
+            args = coeff.get("args", ())
+            if not args:
+                fixed = coeff.get("fixed", {})
+                args = (
+                    fixed.get("a", fixed.get("A")),
+                    fixed.get("b", fixed.get("B")),
+                    fixed.get("e", fixed.get("E")),
+                    fixed.get("c", fixed.get("C")),
+                    fixed.get("d", fixed.get("D")),
+                    fixed.get("f", fixed.get("F")),
+                )
+            resolvers = [_compile_arg(a) for a in args]
+            power = coeff.get("power", 1)
+
+            def w6j_value(bound, ev):
+                return ev.wigner_6j(*[r(bound) for r in resolvers], power)
+
+            return w6j_value
+
+        if typ == "chirality":
+            fixed = coeff.get("fixed", {})
+            ra = _compile_arg(fixed.get("a"))
+            rb = _compile_arg(fixed.get("b"))
+            rc = _compile_arg(fixed.get("c"))
+            return lambda bound, ev: vertex_phase(ra(bound), rb(bound), rc(bound))
+
+        return lambda bound, ev: 1.0  # unknown type: factor of 1, as in the reference
+    except Exception:
+        return lambda bound, ev: _coeff_numeric_value(coeff, bound, ev)
+
+
+class _TermPlan:
+    """
+    The evaluation recipe of ONE canonical term, built once and reused for
+    every grid point (see the section comment above). It mirrors
+    _eval_term_numeric / _sum_over exactly: same grouping of coefficients by
+    the last summed variable they reference, same invariant-suffix reuse,
+    same loop, same floating-point operation order.
+    """
+
+    __slots__ = ("names", "ranges", "const_fns", "ready_at", "invariant_suffix")
+
+    def __init__(self, coeffs):
+        sum_vars = []
+        other_coeffs = []
+        for c in coeffs:
+            if not isinstance(c, dict):
+                continue
+            if c.get("type") == "sum":
+                sum_vars.append((c["index"], c.get("range2", {})))
+            else:
+                other_coeffs.append(c)
+
+        self.names = [name for name, _ in sum_vars]
+        self.ranges = [_compile_range(info) for _, info in sum_vars]
+
+        self.const_fns = []
+        dependent = []  # (coeff, set of sum-var names it references)
+        for c in other_coeffs:
+            refs = _sum_var_names_referenced(c, self.names)
+            if refs:
+                dependent.append((c, refs))
+            else:
+                self.const_fns.append(_compile_coeff(c))
+
+        n = len(sum_vars)
+        self.ready_at = [[] for _ in range(n)]
+        last_index_of = {}
+        for coeff, refs in dependent:
+            last_index = max(self.names.index(r) for r in refs)
+            self.ready_at[last_index].append(_compile_coeff(coeff))
+            last_index_of[id(coeff)] = last_index
+
+        self.invariant_suffix = [False] * n
+        for level in range(n):
+            name = self.names[level]
+            used_later = any(
+                name in refs and last_index_of[id(coeff)] > level
+                for coeff, refs in dependent
+            )
+            if not used_later:
+                used_later = any(
+                    name in sum_vars[later][1].get("depends_on", [])
+                    for later in range(level + 1, n)
+                )
+            self.invariant_suffix[level] = not used_later
+
+    def evaluate(self, bound, ev):
+        """Signed value of the term; `bound` is mutated (F values)."""
+        const_factor = 1.0
+        for fn in self.const_fns:
+            const_factor *= fn(bound, ev)
+        if not self.names:
+            return const_factor
+        # A zero prefactor (e.g. a violated triangle inequality) makes the
+        # whole term zero: skip the entire summation.
+        if const_factor == 0.0:
+            return 0.0
+        return const_factor * self._sum(0, bound, ev)
+
+    def _sum(self, level, bound, ev):
+        """Sum over names[level:]; see _sum_over for the invariants."""
+        name = self.names[level]
+        lo, hi = self.ranges[level](bound)
+        fns = self.ready_at[level]
+        has_inner = level + 1 < len(self.names)
+        cache_this_level = has_inner and self.invariant_suffix[level]
+        cached_inner = None
+        inner_cached = False
+
+        total = 0.0
+        v = lo
+        limit = hi + 1e-9
+        while v <= limit:
+            bound[name] = v
+            factor = 1.0
+            for fn in fns:
+                factor *= fn(bound, ev)
+            if factor != 0.0:
+                if has_inner:
+                    if cache_this_level and inner_cached:
+                        inner = cached_inner
+                    else:
+                        inner = self._sum(level + 1, bound, ev)
+                        if cache_this_level:
+                            cached_inner, inner_cached = inner, True
+                    factor *= inner
+                total += factor
+            v += 1.0
+        return total
+
+
+# Plans are keyed by id(term); the entry keeps a reference to the term, so
+# the id cannot be recycled for a different object while it is cached (and
+# the `is` check below guards against it anyway). Bounded, so a long session
+# that builds thousands of formulas cannot grow it without limit.
+_PLAN_CACHE: Dict[int, tuple] = {}
+_PLAN_CACHE_MAX = 512
+
+
+def _plan_for(term):
+    """The cached _TermPlan of a canonical term (built on first use)."""
+    entry = _PLAN_CACHE.get(id(term))
+    if entry is not None and entry[0] is term:
+        return entry[1]
+    plan = _TermPlan(term.get("coeffs", []))
+    if len(_PLAN_CACHE) >= _PLAN_CACHE_MAX:
+        _PLAN_CACHE.clear()
+    _PLAN_CACHE[id(term)] = (term, plan)
+    return plan
+
+
+def evaluate_terms_numeric(terms, variables, ev):
+    """
+    Evaluate Formula._terms directly, returning the SIGNED total (same
+    sign convention as FormulaEvaluator.evaluate() -- abs() is applied by
+    the caller, at the api.py boundary, not here).
+
+    Uses the compiled plans above; evaluate_terms_numeric_reference() is the
+    original implementation, kept as the oracle the tests compare against.
+    """
+    base_bound = {
+        _sanitize_primes(k): float(v) for k, v in (variables or {}).items()
+    }
+    total = 0.0
+    for term in terms:
+        # Fresh copy per term: F-variable names are globally unique (see
+        # graph_reducer.F_COUNTER), so this is defensive rather than load
+        # -bearing, but it keeps one term's bindings from ever being
+        # visible while evaluating another.
+        total += _plan_for(term).evaluate(dict(base_bound), ev)
+    return total
+
+
+def evaluate_terms_numeric_reference(terms, variables, ev):
+    """The original (slow) implementation: re-parses every argument at every
+    iteration. Kept unchanged as the oracle for tests/test_terms_compiled.py."""
+    base_bound = {
+        _sanitize_primes(k): float(v) for k, v in (variables or {}).items()
+    }
+    total = 0.0
+    for term in terms:
+        total += _eval_term_numeric(term.get("coeffs", []), dict(base_bound), ev)
+    return total
+
+
 class FormulaEvaluator:
     """
     Evaluate arbitrary spin network formulas from a string expression.
@@ -1059,6 +1806,33 @@ class FormulaEvaluator:
     ):
         self._ev = SpinNetworkEvaluator(max_two_j, backend=backend, verbose=verbose)
         self._base_namespace = self._build_namespace()
+
+    @property
+    def backend(self) -> str:
+        """The resolved backend ('serial' or 'multiprocessing'; 'auto' is
+        never returned here -- SpinNetworkEvaluator.__init__ resolves it)."""
+        return self._ev.backend
+
+    def evaluate_terms(
+        self, terms: list, variables: Optional[Dict[str, float]] = None
+    ) -> float:
+        """
+        Evaluate Formula._terms directly (see evaluate_terms_numeric's
+        module-level docstring for why this is faster than evaluate()).
+        Serial only -- for backend='multiprocessing', Formula.evaluate_numeric()
+        falls back to the string path, which still supports chunking.
+
+        Returns the SIGNED value (abs() is applied by the caller in api.py).
+        """
+        return evaluate_terms_numeric(terms, variables, self._ev)
+
+    def evaluate_terms_many(
+        self, terms: list, variable_sets: List[Optional[Dict[str, float]]]
+    ) -> List[float]:
+        """Batch form of evaluate_terms(): one table allocation (self._ev,
+        constructed once by Formula.evaluate_batch()) reused for every
+        entry. Serial only, same reasoning as evaluate_terms()."""
+        return [evaluate_terms_numeric(terms, v, self._ev) for v in variable_sets]
 
     def evaluate_many(
         self,
@@ -1107,8 +1881,11 @@ class FormulaEvaluator:
         ev = self._ev
 
         def theta(j1, j2, j3, power=1.0):
-            sign_exp, mag = ev.theta_symbol(j1, j2, j3, power)
-            return ((-1.0) ** int(round(sign_exp))) * mag
+            # |Θ|^power: in a formula string the sign of a whole theta is
+            # written out as its own (-1)**round(...) factor (see the module
+            # docstring), so theta() itself must not add one.
+            _sign_exp, mag = ev.theta_symbol(j1, j2, j3, power)
+            return mag
 
         def delta(j, power=1.0):
             sign_exp, mag = ev.delta_symbol(j, power)
@@ -1121,6 +1898,11 @@ class FormulaEvaluator:
             violated) instead of raising a division error — this is the
             physical convention used for transition probabilities: an
             inadmissible reconnection contributes zero.
+
+            Unlike theta() above, this uses the SIGNED whole theta
+            θ(c,s,t) = (-1)^(c+s+t) |Θ(c,s,t)|: deltatheta is a standalone
+            factor that canonicalisation never merges with anything, so
+            its sign stays attached to it.
             """
             th_sign, th_mag = ev.theta_symbol(c, s, t, power)
             if th_mag == 0.0:
@@ -1157,6 +1939,7 @@ class FormulaEvaluator:
             {
                 "theta": theta,
                 "delta": delta,
+                "chirality": vertex_phase,
                 "deltatheta": deltatheta,
                 "safe_div": safe_div,
                 "W6j": W6j,

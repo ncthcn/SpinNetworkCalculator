@@ -178,6 +178,19 @@ def _save_graphml(graph: nx.MultiGraph, path: str) -> None:
     # numpy arrays, sympy expressions, …) to a plain string.
     _graphml_ok = (bool, int, float, str)
     for node, attrs in graph_copy.nodes(data=True):
+        # "pos" is a tuple, which GraphML can't store; below it becomes the
+        # string "(x, y)", which _load_graphml does NOT parse back.  Also
+        # write separate float x / y attributes -- the form _load_graphml
+        # reads -- so positions survive a save/load round trip instead of
+        # being replaced by a fresh layout.  Positions matter: vertex
+        # orientations (and hence signs on non-planar graphs) are derived
+        # from them.
+        pos = attrs.get("pos")
+        if isinstance(pos, (tuple, list)) and len(pos) == 2:
+            try:
+                attrs["x"], attrs["y"] = float(pos[0]), float(pos[1])
+            except (TypeError, ValueError):
+                pass  # non-numeric position: leave it as a string only
         for key, value in list(attrs.items()):
             if not isinstance(value, _graphml_ok):
                 graph_copy.nodes[node][key] = str(value)
@@ -250,6 +263,66 @@ def _atomic_label_tokens(label_str: str) -> List[str]:
     return re.findall(r"[A-Za-z_][A-Za-z0-9_]*'*", label_str)
 
 
+def _resolve_atomic_values(variables: dict, needed: List[str]) -> dict:
+    """
+    Fill in formula variables that only appear INSIDE compound edge labels.
+
+    A graph edge can carry a label such as '-n + x_p'.  The user (or
+    args_list_from_args) then supplies a value for that whole label, e.g.
+    {'n': 10, '-n + x_p': 15}, but the formula itself needs the atomic
+    symbol 'x_p'.  Each compound label gives one linear equation
+    (label_expr = value); solving them recovers x_p = 25.
+
+    Parameters
+    ----------
+    variables : dict[str, float]
+        Label (atomic or compound, prime-sanitised) -> numeric value.
+    needed : list[str]
+        Atomic variable names the formula requires.
+
+    Returns
+    -------
+    dict
+        A copy of `variables` with every solvable missing name added.
+        Names that cannot be determined are simply left out; the caller's
+        "unassigned" check then reports them.
+    """
+    import sympy as sp
+
+    missing = [name for name in needed if name not in variables]
+    if not missing:
+        return variables  # common case: nothing to do
+
+    # Atomic values already known, used to simplify the equations
+    known = {sp.Symbol(k): v for k, v in variables.items() if re.fullmatch(r"\w+", k)}
+    unknowns = {sp.Symbol(name) for name in missing}
+
+    # One equation per compound label that involves a missing symbol
+    equations = []
+    for label, value in variables.items():
+        if re.fullmatch(r"\w+", label):
+            continue  # atomic label: already in `known`
+        expr = sp.sympify(label).subs(known)
+        if expr.free_symbols & unknowns:
+            equations.append(sp.Eq(expr, value))
+    if not equations:
+        return variables
+
+    # linsolve handles over-determined but consistent systems (e.g. both
+    # '-n + x_p' and '-n + x_p - 0.5' given); returns EmptySet if inconsistent
+    targets = sorted(unknowns, key=str)
+    solutions = sp.linsolve(equations, targets)
+    if not solutions:
+        raise ValueError(f"Inconsistent label values for {sorted(missing)}")
+    (solution,) = solutions  # FiniteSet with a single tuple
+
+    resolved = dict(variables)
+    for sym, val in zip(targets, solution):
+        if val.is_number:  # skip symbols the equations left undetermined
+            resolved[str(sym)] = float(val)
+    return resolved
+
+
 def _extract_free_variables(formula_string: str) -> List[str]:
     """
     Return all *free* variable names found in a formula string.
@@ -281,6 +354,7 @@ def _extract_free_variables(formula_string: str) -> List[str]:
     BUILTINS = {
         "theta",
         "delta",
+        "chirality",
         "deltatheta",
         "safe_div",
         "W6j",
@@ -363,6 +437,11 @@ class Formula:
         # The canonical coefficient terms (list of dicts).
         # None when this Formula was loaded from a .txt file.
         self._terms: Optional[list] = terms
+
+        # Set only by _from_components() (calculate_probability()'s
+        # numerator/denominator Formula, see that method for why a flat
+        # _terms list can't represent num/den of two independent sums).
+        self._components: Optional[dict] = None
 
         # Pre-compute the formula string (Python expression used for evaluation
         # and for saving to .txt).
@@ -529,6 +608,11 @@ class Formula:
                 if arg.is_numeric:
                     variables[_sanitize_primes(arg.label)] = float(arg.value)
 
+        # Recover atomic symbols that only appear inside compound labels
+        variables = _resolve_atomic_values(
+            variables, [_sanitize_primes(a.label) for a in self._args]
+        )
+
         # Check that every free variable now has a numeric assignment
         unassigned = [
             a.label for a in self._args if _sanitize_primes(a.label) not in variables
@@ -542,12 +626,36 @@ class Formula:
 
         evaluator = FormulaEvaluator(max_two_j=max_two_j, backend=backend)
         try:
-            result = evaluator.evaluate(
-                self._formula_string,
-                # Pass None (not an empty dict) when there are no substitutions;
-                # FormulaEvaluator treats None and {} differently
-                variables=variables if variables else None,
-            )
+            # The terms-based path (see evaluate_terms_numeric in
+            # spin_evaluator.py) evaluates the same canonical coefficients
+            # without ever building/eval()-ing a formula string, and
+            # factors out F-variable-independent factors instead of
+            # recomputing them at every point of the summation -- a large
+            # speedup for graphs with several F-variables. It needs
+            # self._terms, which is None for a Formula loaded from .txt
+            # (backend='multiprocessing' also isn't wired up for it yet;
+            # see PARALLEL_ACCELERATION.md), so both fall back to the
+            # string path, which remains fully correct either way.
+            if self._components is not None and evaluator.backend == "serial":
+                # calculate_probability() result: ratio of two independent
+                # sums, see _from_components(). Must be checked before the
+                # plain _terms branch below -- self._terms is always None
+                # here.
+                result = self._evaluate_components(
+                    evaluator, variables if variables else None
+                )
+            elif self._terms is not None and evaluator.backend == "serial":
+                result = evaluator.evaluate_terms(
+                    self._terms,
+                    variables=variables if variables else None,
+                )
+            else:
+                result = evaluator.evaluate(
+                    self._formula_string,
+                    # Pass None (not an empty dict) when there are no substitutions;
+                    # FormulaEvaluator treats None and {} differently
+                    variables=variables if variables else None,
+                )
         finally:
             evaluator.cleanup()  # always release the underlying wigxjpf C++ resources
 
@@ -623,6 +731,11 @@ class Formula:
                     if arg.is_numeric:
                         variables[_sanitize_primes(arg.label)] = float(arg.value)
 
+            # Recover atomic symbols that only appear inside compound labels
+            variables = _resolve_atomic_values(
+                variables, [_sanitize_primes(a.label) for a in self._args]
+            )
+
             unassigned = [
                 a.label
                 for a in self._args
@@ -637,7 +750,14 @@ class Formula:
         # wigxjpf table allocation, which is the expensive part
         evaluator = FormulaEvaluator(max_two_j=max_two_j, backend=backend)
         try:
-            signed = evaluator.evaluate_many(self._formula_string, variable_sets)
+            # See evaluate_numeric() above for why the terms-based path is
+            # preferred when available.
+            if self._components is not None and evaluator.backend == "serial":
+                signed = self._evaluate_components_many(evaluator, variable_sets)
+            elif self._terms is not None and evaluator.backend == "serial":
+                signed = evaluator.evaluate_terms_many(self._terms, variable_sets)
+            else:
+                signed = evaluator.evaluate_many(self._formula_string, variable_sets)
         finally:
             evaluator.cleanup()
 
@@ -759,6 +879,7 @@ class Formula:
         # initialises the object differently from the normal constructor.
         formula = object.__new__(cls)
         formula._terms = None  # no coefficient terms available
+        formula._components = None
         formula._formula_string = formula_string
 
         # Detect free variables from the formula string
@@ -768,6 +889,102 @@ class Formula:
         ]
 
         return formula
+
+    @classmethod
+    def _from_components(
+        cls,
+        formula_string: str,
+        numerator_formula: Optional["Formula"],
+        numerator_extra: str,
+        denominator_formula: Optional["Formula"],
+        denominator_extra_formula: Optional["Formula"] = None,
+    ) -> "Formula":
+        """
+        Internal factory for calculate_probability(). A probability is
+        (out * extra) / (in * delta): a RATIO of two independently-summed
+        Formulas, not one flat sum-of-terms -- so it cannot get a single
+        _terms list. Flattening it into one string (the old behaviour) threw
+        away out/in's own _terms and forced the exponential, unfactored
+        nested-Sum string path for every evaluation: with 7 nested F-sums
+        (spin~50) that path never finishes. Keeping references to the
+        numerator/denominator sub-Formulas lets evaluate_numeric()/
+        evaluate_batch() fast-path each one via evaluate_terms() (factored,
+        memoized -- see spin_evaluator.evaluate_terms_numeric) and recombine
+        with plain division, matching safe_div's "0 in, 0 out" rule.
+        formula_string (the fully flattened expression) is kept as-is for
+        save()/load() round-tripping and as the backend='multiprocessing'
+        fallback, which isn't wired up for the terms path yet (see
+        PARALLEL_ACCELERATION.md).
+        """
+        import sympy
+
+        formula = object.__new__(cls)
+        formula._terms = None
+        formula._formula_string = formula_string
+        formula._components = {
+            "numerator_formula": numerator_formula,
+            "numerator_extra": numerator_extra,
+            "denominator_formula": denominator_formula,
+            "denominator_extra_formula": denominator_extra_formula,
+        }
+
+        free_var_names = _extract_free_variables(formula_string)
+        formula._args = [
+            UnitArg(label=name, value=sympy.Symbol(name)) for name in free_var_names
+        ]
+        return formula
+
+    def _evaluate_components(self, evaluator, variables: Optional[dict]) -> float:
+        """Fast path for a Formula built by _from_components(): evaluate
+        each sub-Formula via its own _terms instead of the flattened
+        formula_string, then recombine. Returns the SIGNED ratio (same
+        convention as evaluate()/evaluate_terms(); abs() is applied by the
+        caller)."""
+
+        def sub_value(sub_formula: Optional["Formula"]) -> float:
+            if sub_formula is None:
+                return 1.0
+            if sub_formula._terms is not None:
+                return evaluator.evaluate_terms(sub_formula._terms, variables=variables)
+            return evaluator.evaluate(sub_formula._formula_string, variables=variables)
+
+        comp = self._components
+        numerator = sub_value(comp["numerator_formula"])
+        extra = comp["numerator_extra"]
+        if extra not in (None, "1"):
+            numerator *= evaluator.evaluate(extra, variables=variables)
+
+        denominator = sub_value(comp["denominator_formula"])
+        if comp["denominator_extra_formula"] is not None:
+            denominator *= sub_value(comp["denominator_extra_formula"])
+
+        return 0.0 if denominator == 0.0 else numerator / denominator
+
+    def _evaluate_components_many(
+        self, evaluator, variable_sets: List[Optional[dict]]
+    ) -> List[float]:
+        """Batch form of _evaluate_components(); see that method."""
+        n = len(variable_sets)
+
+        def sub_values(sub_formula: Optional["Formula"]) -> List[float]:
+            if sub_formula is None:
+                return [1.0] * n
+            if sub_formula._terms is not None:
+                return evaluator.evaluate_terms_many(sub_formula._terms, variable_sets)
+            return evaluator.evaluate_many(sub_formula._formula_string, variable_sets)
+
+        comp = self._components
+        numerator = sub_values(comp["numerator_formula"])
+        if comp["numerator_extra"] not in (None, "1"):
+            extra = evaluator.evaluate_many(comp["numerator_extra"], variable_sets)
+            numerator = [a * b for a, b in zip(numerator, extra)]
+
+        denominator = sub_values(comp["denominator_formula"])
+        if comp["denominator_extra_formula"] is not None:
+            extra = sub_values(comp["denominator_extra_formula"])
+            denominator = [a * b for a, b in zip(denominator, extra)]
+
+        return [0.0 if d == 0.0 else n / d for n, d in zip(numerator, denominator)]
 
     def __repr__(self) -> str:
         source = "loaded from file" if self._terms is None else "from graph"
@@ -1035,44 +1252,76 @@ class Graph:
     def args_list_from_args(
         self, args: List[UnitArg]
     ) -> Tuple[str, Tuple[float, float], List[List[UnitArg]]]:
-        from src.utils import spin_values_in_range
+        """
+        Build one args list per allowed value of the single free SYMBOL.
+
+        An edge label can be a whole expression, e.g. 'm - n_p + y_p'.  Once
+        n_p and y_p are numeric, that edge is still symbolic, but the thing
+        to scan is the symbol 'm', not the label.  So we:
+          1. collect the free sympy symbols of every still-symbolic arg;
+          2. require exactly one (the scanned symbol);
+          3. intersect the triangle range of every edge whose label depends
+             on it, mapped back from "edge value" to "symbol value";
+          4. substitute each symbol value into every symbolic arg.
+
+        Returns
+        -------
+        (scanned_symbol_name, (s_min, s_max), args_list), or None if no
+        edge could constrain the symbol (neighbours still symbolic).
+        """
+        import sympy as sp
+        from src.utils import spin_values_in_range, symbol_range_from_label
 
         free_args = [arg for arg in args if not arg.is_numeric]
         print(f"Free args: {free_args}")
         if not free_args:
             raise ValueError("No free variables — all are already assigned.")
-        elif len(free_args) > 1:
-            print("")
-            raise ValueError("Too many free variables - only one should be given")
-        else:
-            scanned_label = free_args[0].label
-            print(f"Scanning variable: '{scanned_label}'")
 
-            print(f"args: {args}")
-            rng = self.get_edge_range(scanned_label, args)
-            print(f"Range: {rng}")
-            if rng is not None:
-                spin_values = spin_values_in_range(*rng)
-                print(
-                    f"Triangle-allowed range: [{rng[0]}, {rng[1]}] with integer step 1"
+        # Union of the free symbols appearing in every still-symbolic label
+        symbols = set()
+        for arg in free_args:
+            symbols |= sp.sympify(arg.value).free_symbols
+        if len(symbols) != 1:
+            raise ValueError(
+                f"Exactly one free symbol is needed to scan, found "
+                f"{sorted(str(s) for s in symbols)}"
+            )
+        symbol = symbols.pop()
+        print(f"Scanning variable: '{symbol}'")
+
+        # Intersect the symbol ranges implied by each dependent edge
+        s_min, s_max = None, None
+        for arg in free_args:
+            edge_rng = self.get_edge_range(arg.label, args)
+            if edge_rng is None:
+                continue  # this edge's neighbours are still symbolic
+            lo, hi = symbol_range_from_label(sp.sympify(arg.value), symbol, edge_rng)
+            s_min = lo if s_min is None else max(s_min, lo)
+            s_max = hi if s_max is None else min(s_max, hi)
+
+        if s_min is None:
+            print(
+                "Couldn't derive a triangle-allowed range "
+                "(neighbouring edges still symbolic)"
+            )
+            return None
+        rng = (s_min, s_max)
+        print(f"Triangle-allowed range for '{symbol}': [{s_min}, {s_max}], step 1")
+
+        # One args list per symbol value; numeric args are copied unchanged
+        args_list = [
+            [
+                UnitArg(
+                    arg.label,
+                    arg.value
+                    if arg.is_numeric
+                    else float(sp.sympify(arg.value).subs(symbol, v)),
                 )
-                args_list = [
-                    [
-                        UnitArg(
-                            arg.label, v if arg.label == scanned_label else arg.value
-                        )
-                        for arg in args
-                    ]
-                    for v in spin_values
-                ]
-                return scanned_label, rng, args_list
-            else:
-                # No vertex touching this edge had both other edges numeric yet
-                # (e.g. every neighbour is also symbolic).
-                print(
-                    "Couldn't derive a triangle-allowed range "
-                    "(neighbouring edges still symbolic)"
-                )
+                for arg in args
+            ]
+            for v in spin_values_in_range(*rng)
+        ]
+        return str(symbol), rng, args_list
 
     # ------------------------------------------------------------------
     # GUI methods
@@ -1685,6 +1934,24 @@ class SpinNetwork:
         """Save to a .graphml file.  See Graph.save()."""
         self._graph.save(path)
 
+    def save_tree(self, path: str, names: Optional[dict] = None) -> None:
+        """
+        Save the whole genealogy tree this network belongs to (every
+        ancestor and descendant, with the Transitions between them).
+        Reload it with load_tree().  See src/tree_io.py for the format.
+
+        Parameters
+        ----------
+        path : str
+            Destination folder, e.g. "runs/delta_classical.tree".
+            An existing folder with that name is replaced.
+        names : dict[str, SpinNetwork], optional
+            Human names, e.g. {"n0": n0, "n1xy": n1xy}.
+        """
+        from src.tree_io import save_tree
+
+        save_tree(self, path, names=names)
+
     def evaluate_symbolic(self) -> Formula:
         """Run the symbolic reduction pipeline.  See Graph.evaluate_symbolic()."""
         return self._graph.evaluate_symbolic()
@@ -1872,6 +2139,7 @@ def load_network(path: str) -> SpinNetwork:
 
 from src.probability import calculate_probability  # noqa: E402
 from src.visualizer import TreeVisualizer  # noqa: E402
+from src.tree_io import load_tree  # noqa: E402
 
 # LineageError and Transition are already imported at the top of this file
 # (from src.evolution) and are therefore part of the public API automatically.
@@ -1889,4 +2157,5 @@ __all__ = [
     "LineageError",
     "calculate_probability",
     "TreeVisualizer",
+    "load_tree",
 ]

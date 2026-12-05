@@ -55,6 +55,7 @@ from src.api import Formula, Graph, UnitArg, SpinNetwork, calculate_probability
 from src.evolution import LineageError, Transition
 from src.probability import _delta_theta_factor_string, _label_literal
 from src.spin_evaluator import FormulaEvaluator
+from tests.ring_networks import ring_channel_probabilities
 
 # ---------------------------------------------------------------------------
 # Helpers
@@ -827,6 +828,38 @@ class TestNormalisation:
 
 
 # ===========================================================================
+# The sum rule on networks that need F-moves
+# ===========================================================================
+
+
+class TestNormalisationOnRings:
+    """
+    The sum rule on parents that need F-moves to reduce.
+
+    TestNormalisation's H-shaped parent reduces with triangle and theta moves
+    alone, so it never exercises an F-sum. Here the parent is a ring with one
+    open leg per vertex; merging two NEIGHBOURING legs keeps every glued graph
+    planar.
+
+    Before the theta-sign fix (see TestReductionIsPathIndependent in
+    tests/test_strand_reference.py) the 4-ring summed to 7 and the 6-ring to
+    1.0909...
+    """
+
+    @pytest.mark.parametrize(
+        "n,ring_spin,leg_spin",
+        [(3, 0.5, 1.0), (4, 0.5, 1.0), (5, 0.5, 1.0), (6, 1.0, 1.0), (4, 1.0, 2.0)],
+    )
+    def test_neighbouring_legs_sum_to_one(self, n, ring_spin, leg_spin):
+        probs = ring_channel_probabilities(n, ring_spin, leg_spin, 0, 1)
+        total = sum(probs.values())
+        assert total == pytest.approx(1.0, abs=1e-9), (
+            f"{n}-ring ring={ring_spin} legs={leg_spin}: sum={total!r} "
+            f"from {probs}"
+        )
+
+
+# ===========================================================================
 # Added-edge transitions: the path the sum-rule test does NOT cover
 # ===========================================================================
 
@@ -944,3 +977,89 @@ class TestAddedEdgeTransition:
             if tuple(sorted((str(u), str(v)))) not in {tuple(sorted(e)) for e in drawn}
         ]
         assert sorted(parent_side) == sorted(t.old_open_end_labels)
+
+
+# ===========================================================================
+# _from_components -- the fix for evaluate_numeric() hanging on formulas
+# with several nested F-sums (see src/api.py::Formula._from_components)
+# ===========================================================================
+
+
+class TestComponentsFastPath:
+    """
+    calculate_probability() used to flatten numerator, denominator and the
+    reconnection factor into ONE string and hand it to Formula._from_string,
+    which discards each piece's own _terms. evaluate_numeric() then had no
+    choice but the un-factored nested-Sum string path -- fine for a couple
+    of F-variables, but exponential once a real reconnected graph needs
+    5-7 (a user report: evaluate_numeric() on such a formula did not return
+    in 15 minutes). _from_components() keeps the numerator/denominator as
+    their own Formulas so each can use the fast, factored evaluate_terms()
+    path (already proven against the string path in test_scale.py) instead.
+
+    These tests exercise the *recombination* arithmetic in
+    Formula._evaluate_components(): every one of numerator_formula,
+    numerator_extra, denominator_formula and denominator_extra_formula is
+    populated at once (reconnection + added edges), and the expected value
+    is computed independently -- not by calling the method under test.
+    """
+
+    def build(self):
+        added = nx.MultiGraph()
+        added.add_node("p", pos=(0.0, 0.0))
+        added.add_node("q", pos=(1.0, 0.0))
+        for label in (1.0, 1.0, 1.0):  # norm = Theta(1,1,1)^2 = 576
+            added.add_edge("p", "q", label=label)
+
+        n1 = SpinNetwork(closed_theta((1.0, 1.0, 2.0)))  # norm = Theta(1,1,2)^2
+        _, n2 = link(
+            n1,
+            closed_theta((1.0, 1.0, 1.0)),  # norm = Theta(1,1,1)^2
+            added=Graph(added),
+            triplets=((1.0, 1.0, 2.0),),  # Delta(1)/Theta(1,1,2)
+        )
+        return n1, n2
+
+    def test_all_four_components_are_populated(self):
+        n1, n2 = self.build()
+        formula = calculate_probability(n1, n2)
+        comp = formula._components
+        assert comp is not None
+        assert comp["numerator_formula"] is not None
+        assert comp["numerator_extra"] != "1"
+        assert comp["denominator_formula"] is not None
+        assert comp["denominator_extra_formula"] is not None
+
+    def test_recombination_matches_independently_computed_pieces(self, fev):
+        n1, n2 = self.build()
+        formula = calculate_probability(n1, n2)
+
+        norm_out = abs(fev.evaluate("theta(1.0, 1.0, 1.0, 2)"))
+        norm_in = abs(fev.evaluate("theta(1.0, 1.0, 2.0, 2)"))
+        norm_delta = abs(fev.evaluate("theta(1.0, 1.0, 1.0, 2)"))
+        extra = abs(fev.evaluate("deltatheta(1.0, 1.0, 2.0)"))
+        expected = (norm_out * extra) / (norm_in * norm_delta)
+
+        assert formula.evaluate_numeric() == pytest.approx(expected, rel=1e-9)
+
+    def test_matches_the_original_flattened_string_path(self, fev):
+        """The fast component path and the (slow but always-correct)
+        flattened-string path must agree on the exact same Formula."""
+        n1, n2 = self.build()
+        formula = calculate_probability(n1, n2)
+
+        fast = formula.evaluate_numeric()
+        slow = abs(fev.evaluate(formula._formula_string))
+        assert fast == pytest.approx(slow, rel=1e-9)
+
+    def test_batch_evaluation_uses_components_too(self):
+        """evaluate_batch() must take the same fast path, not silently
+        fall back to the flattened string for repeated evaluations."""
+        n1 = SpinNetwork(closed_theta())
+        args = SpinNetwork(closed_theta())
+        _, n2 = link(n1, args)
+        formula = calculate_probability(n1, n2)
+        assert formula._components is not None
+
+        results = formula.evaluate_batch([[], []])
+        assert results == [pytest.approx(1.0), pytest.approx(1.0)]

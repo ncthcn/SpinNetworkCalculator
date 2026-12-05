@@ -20,15 +20,21 @@ Each trivalent vertex has a ``reference_orientation``: a fixed cyclic order of
 its three incident edges, captured once when the vertex reaches degree 3.
 Changing the 2D layout may reorder those edges, accumulating a phase factor.
 
-**Phase formula** — for an elementary adjacent transposition swapping the two
-edges with labels *a* and *b* at a vertex whose third (spectator) edge has
-label *c*:
+**Phase formula** — swapping any two of the edges a, b, c at a vertex, i.e.
+reversing its cyclic order, multiplies the network by the chirality sign
 
-    phase_factor = (-1) ** (2 * c * (a + b - c))
+    λ(a, b, c) = (-1) ** (a + b + c + 4*(a*b + b*c + a*c))
+               = (-1) ** (-a**2 - b**2 - c**2 + 2*(a*b + b*c + a*c))
 
-For a valid trivalent vertex (triangle inequality + integer-sum rule),
-``a + b - c`` is a non-negative integer and ``2c`` is an integer, so the
-exponent is always an integer and the factor is ±1.
+(:func:`vertex_phase`). It is symmetric in a, b, c, and ±1 for every vertex
+with integer a + b + c. It has been checked against the independent strand
+evaluator in tests/strand_reference.py (tests/test_ribbon_reducer.py).
+
+Where it matters: a norm glues a network to its mirror image, so flipping a
+vertex also flips its mirror partner and λ² = 1 -- norms never depend on the
+drawing. λ is needed to REDUCE glued graphs that are not planar
+(src/ribbon_reducer.py), which flips vertices to turn cycles into faces;
+:func:`rotation_from_positions` supplies the drawn orientation it starts from.
 """
 
 from __future__ import annotations
@@ -285,15 +291,73 @@ def phase_factor_for_transposition(
 
 def vertex_phase(a: float, b: float, c: float) -> float:
     """
-    Sign acquired by swapping any two edges at a vertex carrying (a, b, c).
+    Sign acquired by swapping any two edges at a vertex carrying (a, b, c),
+    i.e. by reversing the vertex's cyclic order ("flipping" its chirality).
 
         (-1) ** (a + b + c + 4*(a*b + b*c + a*c))
 
-    Kept as a plain numeric helper so the reduction moves can call it without
-    constructing edge references.
+    Equivalently (-1) ** (-a**2 - b**2 - c**2 + 2*(a*b + b*c + a*c)): with
+    S = a+b+c the second exponent is -S**2 + 4*(ab+bc+ca), so the two
+    exponents differ by S**2 + S = S*(S+1), which is always even. Both are
+    integers for any triple with integer a+b+c, since 4ab = (2a)(2b).
+
+    Kept as a plain numeric helper so the reduction moves (and the evaluator,
+    for "chirality" coefficients) can call it without constructing edge
+    references.
     """
     exponent = (a + b + c) + 4.0 * (a * b + b * c + a * c)
     return float((-1) ** int(round(exponent)))
+
+
+def rotation_from_positions(graph: nx.MultiGraph, vertex) -> list:
+    """
+    Counter-clockwise order of the half-edges at `vertex`, read off the drawing.
+
+    Parameters
+    ----------
+    graph : nx.MultiGraph
+        A graph whose nodes may carry a "pos" = (x, y) attribute.
+    vertex : hashable
+        The node whose half-edges to order.
+
+    Returns
+    -------
+    list of (vertex, neighbour, key)
+        One entry ("dart") per half-edge at `vertex`, so a self-loop appears
+        twice. Sorted by the polar angle from `vertex` to the neighbour's
+        "pos". Ties -- parallel edges, coincident or missing positions -- keep
+        networkx's iteration order, which is deterministic.
+
+    Notes
+    -----
+    "Counter-clockwise" is meant in the coordinates stored in "pos". The
+    drawing GUI stores Tk canvas coordinates, whose y axis points DOWN, so on
+    screen this order is clockwise. That is a global mirror image, and it does
+    not change any norm: a norm glues the network to its mirror image, so
+    every vertex flip in the ket comes with the same flip in the bra, and
+    their signs cancel (λ² = 1). For the same reason a degenerate drawing is
+    harmless -- it only changes the route the reduction takes.
+    """
+    darts = []
+    for _, neighbour, key in graph.edges(vertex, keys=True):
+        darts.append((vertex, neighbour, key))
+        if neighbour == vertex:
+            # networkx reports a self-loop once, but it has two half-edges here.
+            darts.append((vertex, neighbour, key))
+
+    def polar_angle(dart):
+        try:
+            x0, y0 = graph.nodes[vertex]["pos"]
+            x1, y1 = graph.nodes[dart[1]]["pos"]
+            dx, dy = float(x1) - float(x0), float(y1) - float(y0)
+        except (KeyError, TypeError, ValueError):
+            return 0.0  # no usable position: tie, keep networkx order
+        if dx == 0.0 and dy == 0.0:
+            return 0.0
+        return math.atan2(dy, dx)
+
+    # sorted() is stable, so tied darts keep their networkx order.
+    return sorted(darts, key=polar_angle)
 
 
 # ---------------------------------------------------------------------------

@@ -49,6 +49,7 @@ from src.graph_reducer import (
     build_kronecker_coeff,
     build_sum_coeff,
     build_theta_coeff,
+    build_theta_sign_coeff,
 )
 from src.norm_reducer import (
     apply_kroneckers,
@@ -122,6 +123,26 @@ class TestApplyKroneckers:
             first == second
         ), f"'a' and 'b' were identified but map to {first!r} and {second!r}"
         assert first in ("a", "b")
+
+    def test_labels_inside_a_sign_exponent_are_substituted(self):
+        """
+        The reducers emit a theta's sign (-1)^(a+b+c) before this pass runs.
+        Its labels live in a list of (coefficient, label) pairs, which must
+        be rewritten pair by pair (the list itself is unhashable, so it used
+        to crash with TypeError), and consistently with the theta beside it.
+        """
+        out = apply_kroneckers(
+            term(
+                build_kronecker_coeff("a", "b"),
+                build_theta_coeff("b", "x", "y"),
+                build_theta_sign_coeff("b", "x", "y"),
+            )
+        )
+        theta = next(c for c in out["coeffs"] if c["type"] == "theta")
+        sign = next(c for c in out["coeffs"] if c["type"] == "sign")
+        labels = [label for _coeff, label in sign["fixed"]["args"]]
+        assert labels == [theta["fixed"]["a"], "x", "y"]
+        assert [coeff for coeff, _label in sign["fixed"]["args"]] == ["+", "+", "+"]
 
     def test_equality_is_transitive(self):
         """a=b and b=c must put a, b and c all in the same class."""

@@ -60,6 +60,22 @@ class TestThetaSymbol(unittest.TestCase):
         result = signed(self.evaluator.theta_symbol(1, 1, 5))
         self.assertEqual(result, 0.0)
 
+    def test_theta_wrong_parity_is_zero(self):
+        """theta(j1,j2,j3) must be 0 when j1+j2+j3 is not an integer, even
+        when the plain triangle inequality |j1-j2|<=j3<=j1+j2 is satisfied.
+
+        (0.5, 1.0, 1.0) passes that inequality (sum=2.5) but is not a
+        physically valid triangle -- j1+j2+j3 must itself be an integer for
+        the three factorial arguments to be valid (non-negative integers).
+        Before this check existed, int() silently truncated a non-integer
+        factorial argument and returned a wrong nonzero value instead of 0,
+        which corrupted norms/probabilities in any F-variable summation
+        wide enough to actually reach such an argument.
+        """
+        self.assertTrue(abs(0.5 - 1.0) <= 1.0 <= 0.5 + 1.0)  # inequality holds
+        result = signed(self.evaluator.theta_symbol(0.5, 1.0, 1.0))
+        self.assertEqual(result, 0.0)
+
     def test_theta_sign_even(self):
         """Test theta sign for even j+k+l"""
         # For j+k+l even, sign should be positive

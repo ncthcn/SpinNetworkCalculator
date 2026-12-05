@@ -31,7 +31,8 @@ would be wrong together. This file closes that gap: it compares the full
 pipeline (glue -> F-moves -> triangle reductions -> canonicalise -> evaluate)
 against a calculation that knows nothing about 6j symbols.
 
-Doing so immediately exposed a real defect; see TestKnownDefect at the end.
+Doing so immediately exposed a real defect (a lost theta sign, now fixed);
+see TestReductionIsPathIndependent at the end.
 """
 
 import os
@@ -86,13 +87,18 @@ def cube(j=1.0):
     return _pos(g)
 
 
-def ring_with_legs(n, j=1.0):
-    """An n-cycle of trivalent vertices, each carrying one open leg."""
+def ring_with_legs(n, j=1.0, leg=None):
+    """
+    An n-cycle of trivalent vertices, each carrying one open leg.
+
+    Ring edges carry spin j; each leg carries `leg` (default: j as well).
+    """
+    leg = j if leg is None else leg
     g = nx.MultiGraph()
     ring = [f"n{i}" for i in range(n)]
     for i, node in enumerate(ring):
         g.add_edge(node, ring[(i + 1) % n], label=j)
-        g.add_edge(node, f"L{i}", label=j)
+        g.add_edge(node, f"L{i}", label=leg)
     return _pos(g)
 
 
@@ -243,27 +249,27 @@ class TestThetaNormalisationDiscrepancy:
         )
 
 
-class TestKnownDefect:
+class TestReductionIsPathIndependent:
     """
-    The reduction is not independent of the path it takes.
+    The norm must not depend on which face the reduction attacks first.
 
-    ``pick_smallest_interior_face_gt3`` chooses ``min(cycles, key=len)``.  When
-    several faces share the shortest length -- which is the normal case -- the
-    winner is whichever ``list_face_cycles`` emitted first, i.e. traversal
-    order.  Different choices give different norms, so the result depends on
-    node naming rather than on the graph.
-
-    Ground truth for the 4-ring is 6144, confirmed three independent ways:
-    the strand oracle below, a hand derivation via
+    This class used to be ``TestKnownDefect`` (two strict xfails): the 4-ring
+    gave 4608 on the default face choice and 6144 on another, 6144 being
+    correct -- confirmed by the strand oracle, by a hand derivation via
     ``Theta(1,1,1)^4 * sum_F W6j(1,1,1,1,1,F)^4 * Delta_F = 331776/54``, and
-    one of the code's own face choices.  The default choice returns 4608.
+    by one of the code's own face choices.
+
+    Root cause: a whole theta network has the sign (-1)^(a+b+c), but
+    canonicalise_terms() merges every Θ(a,b,c) -- whole thetas and the
+    square-root thetas of the 6j expansion alike -- into one factor by adding
+    powers, and the evaluator then signed the merged factor by its merged
+    power. When an F-dependent theta's powers cancelled, its sign vanished,
+    so the terms of the F-sum were added with the wrong relative sign.
+    Fixed by making a formula's theta a magnitude and emitting each whole
+    theta's sign as its own sign coefficient (graph_reducer.
+    build_theta_sign_coeff). See the module docstring of spin_evaluator.py.
     """
 
-    @pytest.mark.xfail(
-        reason="reduction is path-dependent: the 4-ring gives 4608 on the "
-        "default face choice and 6144 on another; 6144 is correct",
-        strict=True,
-    )
     def test_four_ring_matches_the_oracle(self):
         from src.gluer import glue_open_edges
 
@@ -273,11 +279,6 @@ class TestKnownDefect:
         got = Graph(g).evaluate_symbolic().evaluate_numeric()
         assert got == pytest.approx(reference, rel=1e-9)
 
-    @pytest.mark.xfail(
-        reason="same path-dependence, seen directly: forcing the F-move onto "
-        "different faces of one fixed graph changes the norm",
-        strict=True,
-    )
     def test_norm_is_independent_of_which_face_the_f_move_uses(self):
         import src.graph_reducer as graph_reducer
 
@@ -303,3 +304,24 @@ class TestKnownDefect:
         assert (
             len(values) == 1
         ), f"the norm depends on which face the F-move is applied to: {sorted(values)}"
+
+    @pytest.mark.parametrize("n", [3, 4, 5, 6])
+    def test_mixed_spin_rings_match_the_oracle(self, n):
+        """
+        Spin-1/2 rings with spin-1 legs. Before the fix, the 4- and 6-rings
+        came out as 12 and 726 instead of 84 and 732.
+
+        Every vertex here is (1/2, 1/2, 1), whose pair counts are all 0 or 1,
+        so the oracle's normalisation coincides with src/'s (see
+        TestThetaNormalisationDiscrepancy) and the values can be compared
+        directly.
+        """
+        from src.gluer import glue_open_edges
+
+        g = ring_with_legs(n, 0.5, leg=1.0)
+        reference = abs(evaluate(glue_open_edges(g)))
+        got = Graph(g).evaluate_symbolic().evaluate_numeric()
+        assert got == pytest.approx(reference, rel=1e-9), (
+            f"{n}-ring (1/2 ring, spin-1 legs): pipeline {got!r}, "
+            f"oracle {reference!r}"
+        )

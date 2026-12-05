@@ -38,6 +38,17 @@ os.makedirs("graph_snapshots", exist_ok=True)
 # never clash across multiple F-moves in one reduction.
 F_COUNTER = {"value": 0}
 
+# f_range_with_symbolic returns None only when it can PROVE the two
+# triangle-inequality conditions are numerically inconsistent (a genuine
+# parity mismatch between fully-known labels) -- i.e. the term is
+# mathematically zero for every value of F. Any finite width works here
+# without affecting correctness: wigxjpf/theta_symbol independently zero
+# every term whose F value violates a triangle inequality, so this range
+# only controls how many always-zero iterations get executed, never the
+# result. It must stay FINITE (an actually-unbounded Sum would hang), and
+# wide enough to comfortably cover the target spin scale.
+_ZERO_TERM_FALLBACK_TWO_J = 400  # spins 0..200, doubled units
+
 
 class ReductionError(RuntimeError):
     """
@@ -95,9 +106,15 @@ def build_delta_coeff(j, power=1):
     return {"type": "delta", "list_order": ["j"], "fixed": fixed, "power": power}
 
 
-# Records a factor Θ(a, b, c) = (a+b+c+1)! / [(a+b-c)!(a-b+c)!(-a+b+c)!].
+# Records a factor |Θ(a, b, c)| = (a+b+c+1)! / [(a+b-c)!(a-b+c)!(-a+b+c)!].
 # Appears in 2-cycle reductions (one theta per digon) and triangle
 # reductions (one theta for the internal triangle).
+#
+# This is the MAGNITUDE only. A whole theta network has the value
+# θ(a,b,c) = (-1)^(a+b+c) |Θ(a,b,c)|, so every reducer that produces a whole
+# theta must also append build_theta_sign_coeff(a, b, c) -- see the module
+# docstring of spin_evaluator.py for why the sign cannot live inside the
+# theta coefficient itself.
 def build_theta_coeff(a, b, c, power=1):
     fixed = {"a": a, "b": b, "c": c}
     for key in ["a", "b", "c"]:
@@ -109,6 +126,35 @@ def build_theta_coeff(a, b, c, power=1):
         "list_order": ["a", "b", "c"],
         "fixed": fixed,
         "power": power,
+    }
+
+
+# Records the sign (-1)^(a+b+c) of a whole theta network θ(a, b, c).
+# Emitted next to build_theta_coeff() by every reducer that evaluates a whole
+# theta (theta, 2-cycle and triangle reductions). The exponent a+b+c is an
+# integer for any admissible triple, and it is LINEAR in the labels, so the
+# ordinary "sign" coefficient can hold it and canonicalise_terms() can merge
+# it with every other sign of the term. The sign is the same for Θ^(+1) and
+# Θ^(-1), so the power does not matter here.
+def build_theta_sign_coeff(a, b, c):
+    return {"type": "sign", "fixed": {"args": [("+", a), ("+", b), ("+", c)]}}
+
+
+# Records the chirality sign λ(a, b, c) = (-1)^(a+b+c+4(ab+bc+ca)) picked up
+# when the cyclic order of the edges a, b, c at a vertex is reversed
+# ("flipping" the vertex): value(G) = λ · value(G with that vertex flipped).
+# Emitted by ribbon_reducer.py, which flips vertices to turn a cycle into a
+# face before reducing it.
+#
+# Unlike build_theta_sign_coeff, the exponent contains products of labels, so
+# it cannot be an ordinary "sign" coefficient (whose exponent must be linear
+# for canonicalise_sign to merge it). It is its own coefficient type,
+# evaluated numerically by orientation.vertex_phase().
+def build_chirality_coeff(a, b, c):
+    return {
+        "type": "chirality",
+        "list_order": ["a", "b", "c"],
+        "fixed": {"a": a, "b": b, "c": c},
     }
 
 
@@ -267,6 +313,7 @@ def apply_two_cycle_reduction(term):
 
     coeffs.append(build_kronecker_coeff(a_lbl, b_lbl))
     coeffs.append(build_theta_coeff(a_lbl, int_lbl_1, int_lbl_2))
+    coeffs.append(build_theta_sign_coeff(a_lbl, int_lbl_1, int_lbl_2))
     coeffs.append(build_delta_coeff(a_lbl, -1))
 
     if G.has_node(u):
@@ -295,6 +342,7 @@ def apply_theta_reduction(term):
     u, v, int_lbl_1, int_lbl_2, int_lbl_3 = cand
 
     coeffs.append(build_theta_coeff(int_lbl_1, int_lbl_2, int_lbl_3))
+    coeffs.append(build_theta_sign_coeff(int_lbl_1, int_lbl_2, int_lbl_3))
 
     if G.has_node(u):
         G.remove_node(u)
@@ -359,6 +407,7 @@ def apply_triangle_reduction(term):
 
     coeffs.append(build_6j_coeff(a, b, f, c, d, e))
     coeffs.append(build_theta_coeff(b, c, f))
+    coeffs.append(build_theta_sign_coeff(b, c, f))
     coeffs.append(build_delta_coeff(f, -1))
 
     return {"graph": G, "coeffs": coeffs}
@@ -431,11 +480,19 @@ def f_move_recouple_term(term, cycle_nodes, i):
             term["f_ranges"] = {}
         term["f_ranges"][f_symbol] = (rng.get("Fmin"), rng.get("Fmax"))
     else:
-        # Fall back to a conservative range when bounds cannot be computed.
-        coeffs.append(build_sum_coeff(f_symbol, {"Fmin": 0, "Fmax": 40, "parity": 0}))
+        # rng is None: a_label/b_label/c_label/d_label are numerically
+        # inconsistent (see _ZERO_TERM_FALLBACK_TWO_J above) -- this term
+        # is identically zero. Emit a finite placeholder sum so the pipeline
+        # can keep going; every iteration will evaluate to zero downstream.
+        coeffs.append(
+            build_sum_coeff(
+                f_symbol,
+                {"Fmin": 0, "Fmax": _ZERO_TERM_FALLBACK_TWO_J, "parity": 0},
+            )
+        )
         if "f_ranges" not in term:
             term["f_ranges"] = {}
-        term["f_ranges"][f_symbol] = (0, 40)
+        term["f_ranges"][f_symbol] = (0, _ZERO_TERM_FALLBACK_TWO_J)
 
     # The F-move produces a 6j symbol with arguments [a, b, F, d, c, e].
     coeffs.append(
@@ -584,6 +641,16 @@ def _assert_fully_reduced(term, why):
 
 
 def reduce_all_cycles(glued_graph):
+    # A non-planar graph has no faces for the moves below to act on (the old
+    # fallback reduced arbitrary cycles instead, which gives wrong values).
+    # It is reduced using the vertex orientations instead; see
+    # ribbon_reducer.py. Planar graphs stay planar under every move below, so
+    # the check is needed only once, here.
+    if glued_graph.number_of_edges() > 0 and not nx.check_planarity(glued_graph)[0]:
+        from .ribbon_reducer import reduce_ribbon  # lazy: it imports this module
+
+        return reduce_ribbon(glued_graph)
+
     term = {"graph": glued_graph, "coeffs": []}
 
     max_iters = 10000

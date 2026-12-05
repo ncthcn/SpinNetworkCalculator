@@ -224,3 +224,131 @@ def evaluate(graph, normalise=False, loop_value=-2.0, orientation=None):
         for w in widths:
             total /= factorial(w)
     return total
+
+
+# ---------------------------------------------------------------------------
+# Ribbon graphs: networks with an orientation at every vertex
+# ---------------------------------------------------------------------------
+#
+# evaluate() above routes strands through a vertex in a fixed LINEAR order
+# of its edges, which is enough for magnitudes but not for signs. The
+# functions below follow the Kauffman-Lins picture exactly, so that signs can
+# be compared too:
+#
+#   * every vertex has a CYCLIC (counter-clockwise) order of its half-edges;
+#   * the ports of a half-edge are numbered counter-clockwise around its
+#     vertex, and a vertex joins neighbouring edges by NESTED arcs;
+#   * along an edge, port k at one end meets port n-1-k at the other (flat
+#     parallel strands), permuted by the antisymmetriser;
+#   * every closed loop is worth -2 and the antisymmetrisers are normalised
+#     (1/n!), i.e. the Kauffman-Lins convention at A = -1.
+#
+# At A = -1 a crossing is just a permutation of strands, so the same rule
+# evaluates orientations that cannot be drawn without crossings.
+
+
+def evaluate_ribbon(edges, rotation):
+    """
+    Signed Kauffman-Lins value of a network with vertex orientations.
+
+    Parameters
+    ----------
+    edges : dict
+        {eid: (u, v, j)}: edge eid joins u (its end 0) to v (its end 1) with
+        spin j.
+    rotation : dict
+        {vertex: [(eid, end), (eid, end), (eid, end)]} -- the half-edges at
+        each vertex, counter-clockwise.
+    """
+    vmatch = {}
+
+    def join(p, q):
+        vmatch[p], vmatch[q] = q, p
+
+    for _vertex, half_edges in rotation.items():
+        a, b, c = (edges[e][2] for e, _end in half_edges)
+        size_a, size_b, size_c = (int(round(2 * x)) for x in (a, b, c))
+        n_ab, n_bc, n_ca = (int(round(x)) for x in (a + b - c, b + c - a, c + a - b))
+        h1, h2, h3 = half_edges
+        for k in range(n_ab):
+            join((h1, size_a - 1 - k), (h2, k))
+        for k in range(n_bc):
+            join((h2, size_b - 1 - k), (h3, k))
+        for k in range(n_ca):
+            join((h3, size_c - 1 - k), (h1, k))
+
+    eids = sorted(edges)
+    widths = [int(round(2 * edges[e][2])) for e in eids]
+    antisymmetrisers = [itertools.permutations(range(w)) for w in widths]
+    total = 0.0
+    for choice in itertools.product(*antisymmetrisers):
+        ematch, sign = {}, 1
+        for e, w, perm in zip(eids, widths, choice):
+            sign *= _sign(perm)
+            for k in range(w):
+                p, q = ((e, 0), k), ((e, 1), w - 1 - perm[k])
+                ematch[p], ematch[q] = q, p
+        unvisited, loops = set(ematch), 0
+        while unvisited:
+            start = port = next(iter(unvisited))
+            while True:
+                unvisited.discard(port)
+                port = ematch[port]
+                unvisited.discard(port)
+                port = vmatch[port]
+                if port == start:
+                    break
+            loops += 1
+        total += sign * (-2.0) ** loops
+    for w in widths:
+        total /= factorial(w)
+    return total
+
+
+def glued_ribbon(open_graph):
+    """
+    The norm network of an open network, as (edges, rotation) for
+    evaluate_ribbon(): the network (ket) glued leg by leg to its mirror image
+    (bra).
+
+    Each vertex of degree 3 gets the counter-clockwise order of its edges
+    read from the "pos" attributes (ties broken by the order networkx lists
+    the edges); the bra copy of the vertex gets the reversed order.
+    """
+    import math
+
+    def is_leaf(n):
+        return open_graph.degree(n) == 1
+
+    edges, dart = {}, {}
+    for side in ("ket", "bra"):
+        for u, v, key, data in open_graph.edges(keys=True, data=True):
+            if is_leaf(u) or is_leaf(v):
+                continue
+            e = len(edges)
+            edges[e] = ((side, u), (side, v), float(data["label"]))
+            dart[(side, u, v, key)] = (e, 0)
+            dart[(side, v, u, key)] = (e, 1)
+    for u, v, key, data in open_graph.edges(keys=True, data=True):
+        if not (is_leaf(u) or is_leaf(v)):
+            continue
+        leaf, inner = (u, v) if is_leaf(u) else (v, u)
+        e = len(edges)
+        edges[e] = (("ket", inner), ("bra", inner), float(data["label"]))
+        dart[("ket", inner, leaf, key)] = (e, 0)
+        dart[("bra", inner, leaf, key)] = (e, 1)
+
+    rotation = {}
+    for n in open_graph.nodes:
+        if open_graph.degree(n) != 3:
+            continue
+        x0, y0 = open_graph.nodes[n]["pos"]
+        ranked = []
+        for index, (_n, m, key) in enumerate(open_graph.edges(n, keys=True)):
+            x1, y1 = open_graph.nodes[m]["pos"]
+            angle = math.atan2(y1 - y0, x1 - x0) if (x1, y1) != (x0, y0) else 0.0
+            ranked.append((angle, index, m, key))
+        order = [(m, key) for _angle, _index, m, key in sorted(ranked)]
+        rotation[("ket", n)] = [dart[("ket", n, m, key)] for m, key in order]
+        rotation[("bra", n)] = [dart[("bra", n, m, key)] for m, key in order][::-1]
+    return edges, rotation

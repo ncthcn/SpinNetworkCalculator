@@ -14,7 +14,7 @@
 #     You should have received a copy of the GNU General Public License
 #     along with this program.  If not, see <https://www.gnu.org/licenses/>.
 
-from .utils import is_numeric_label
+from .utils import is_numeric_label, merge_f_ranges
 
 # -----------------------------------------------------------------------
 # norm_reducer.py — post-reduction simplification and canonicalisation
@@ -99,7 +99,20 @@ def apply_kroneckers(term):
             nc["args"] = tuple(subst.get(a, a) for a in nc["args"])
 
         if "fixed" in nc:
-            nc["fixed"] = {k: subst.get(v, v) for k, v in nc["fixed"].items()}
+            if nc.get("type") == "sign":
+                # A sign stores {"args": [(coefficient, label), ...]}: a LIST,
+                # which cannot be looked up in subst (lists are unhashable).
+                # Substitute the label inside each pair instead. Needed since
+                # the reducers emit theta signs (-1)^(a+b+c) BEFORE this pass,
+                # and a Kronecker may identify one of those labels with another.
+                nc["fixed"] = {
+                    "args": [
+                        (coeff_str, subst.get(label, label))
+                        for coeff_str, label in nc["fixed"].get("args", [])
+                    ]
+                }
+            else:
+                nc["fixed"] = {k: subst.get(v, v) for k, v in nc["fixed"].items()}
 
         if nc.get("type") == "sum":
             idx = nc["index"]
@@ -107,12 +120,14 @@ def apply_kroneckers(term):
             if idx in sums:
                 old_rng = sums[idx].get("range2")
                 if old_rng and rng:
-                    Fmin = max(old_rng["Fmin"], rng["Fmin"])
-                    Fmax = min(old_rng["Fmax"], rng["Fmax"])
-                    parity = old_rng.get("parity", rng.get("parity"))
-                    if Fmin > Fmax:
+                    # merge_f_ranges preserves either side's symbolic
+                    # Fmin/Fmax expression instead of collapsing to the
+                    # internal numeric estimate (which can be math.inf for
+                    # an unresolved dependency -- see utils.get_value_range).
+                    merged = merge_f_ranges(old_rng, rng)
+                    if merged is None:
                         return None  # empty summation range: term vanishes
-                    sums[idx]["range2"] = {"Fmin": Fmin, "Fmax": Fmax, "parity": parity}
+                    sums[idx]["range2"] = merged
                 elif rng:
                     sums[idx]["range2"] = rng
             else:
@@ -146,6 +161,9 @@ def apply_kroneckers(term):
 #   (-1)^(-a-b-c-d+2f)  ×  Δ_f  ×  Θ(a,b,e)^(1/2)  ×  Θ(c,d,e)^(1/2)
 #   ×  Θ(b,c,f)^(-1/2)  ×  Θ(a,d,f)^(-1/2)  ×  W6j(a,b,e,c,d,f)
 # The W6j symbol is the "pure" Wigner 6j, evaluated by wigxjpf.
+# Every Θ here is a MAGNITUDE |Θ|: the sign (-1)^(-a-b-c-d+2f) is exactly
+# sign(θ(a,d,f)·θ(b,c,f)) of the two signed thetas in the Kauffman-Lins
+# denominator, and the square-root factors carry no sign of their own.
 # Returns a list of coefficient dicts that replace the single 6j entry.
 def expand_6j_symbolic(coeff):
     fixed = coeff.get("fixed", {})
@@ -344,6 +362,7 @@ def canonicalise_terms(terms):
     for term in terms:
         power_accumulator = {}
         sign_coeffs = []
+        chirality_coeffs = []  # vertex-flip signs λ(a,b,c), see ribbon_reducer.py
         non_canonical_coeffs = []
 
         for c in term["coeffs"]:
@@ -364,6 +383,10 @@ def canonicalise_terms(terms):
                 power_accumulator[typ_key] = power_accumulator.get(typ_key, 0) + power
             elif typ == "sign":
                 sign_coeffs.append(c)
+            elif typ == "chirality":
+                # Kept as individual factors (their exponent is not linear, so
+                # they cannot merge into the sign), but placed like signs below.
+                chirality_coeffs.append(c)
             else:
                 non_canonical_coeffs.append(c)
 
@@ -453,10 +476,16 @@ def canonicalise_terms(terms):
 
         sign_before_sum = [s for s in sign_coeffs if not contains_summed_var(s)]
         sign_after_sum = [s for s in sign_coeffs if contains_summed_var(s)]
+        chirality_before_sum = [
+            s for s in chirality_coeffs if not contains_summed_var(s)
+        ]
+        chirality_after_sum = [s for s in chirality_coeffs if contains_summed_var(s)]
 
         new_coeffs.extend(sign_before_sum)
+        new_coeffs.extend(chirality_before_sum)
         new_coeffs.extend([c for c in non_canonical_coeffs if c.get("type") == "sum"])
         new_coeffs.extend(sign_after_sum)
+        new_coeffs.extend(chirality_after_sum)
         new_coeffs.extend(coeffs_after_sum)
         new_coeffs.extend([c for c in non_canonical_coeffs if c.get("type") != "sum"])
 

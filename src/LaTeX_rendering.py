@@ -98,6 +98,7 @@ def latex_6j(a, b, f, c, d, e):
 #   W6j        →  brace-matrix notation with _W subscript
 #   theta      →  \Theta(a, b, c)^p
 #   delta      →  \Delta_j^p
+#   chirality  →  the vertex-flip sign λ(a, b, c)
 #   Kronecker  →  \delta_{c,d}
 def latex_formatting(terms):
     all_factors = []
@@ -210,6 +211,15 @@ def latex_formatting(terms):
                 else:
                     factors.append(rf"\Delta_{{{j}}}")
 
+            elif typ == "chirality":
+                # The sign of a vertex flip, emitted by ribbon_reducer.py:
+                #   λ(a, b, c) = (-1)^(a+b+c+4(ab+bc+ca))
+                #              = (-1)^(-a²-b²-c²+2(ab+bc+ca))
+                # (orientation.vertex_phase). a, b, c may be numbers, names
+                # such as "F_1", or composite labels such as "-n + x".
+                a, b, cval = (fixed.get(k) for k in ("a", "b", "c"))
+                # TODO(human): append this factor's LaTeX string to `factors`.
+
             elif typ == "Kronecker":
                 c1 = fixed.get("c", fixed.get("C"))
                 d1 = fixed.get("d", fixed.get("D"))
@@ -286,7 +296,17 @@ def _sign_coeff_to_exponent_str(sign_args):
             except (TypeError, ValueError):
                 numeric_coeff = 1
 
-        val_str = _arg_str(val)
+        # Parenthesised unconditionally: val can be a COMPOSITE label (e.g.
+        # "-n + x", from a reconnected/non-planar transition graph -- see
+        # Formula.__init__'s note on composite edge labels), not just a
+        # bare identifier. Without parens, "- 6*" + "-n + x" produces the
+        # STRING "- 6*-n + x", which Python parses as (-6*-n) + x = 6n + x
+        # instead of the intended -6*(-n+x) = 6n - 6x -- silently wrong by
+        # the full un-distributed remainder of the expression, for every
+        # coefficient except +1 (a bare "+val_str" is safe: adding an
+        # unparenthesised sum is the same as adding its own terms one by
+        # one). A bare identifier like "n" wrapped as "(n)" costs nothing.
+        val_str = f"({_arg_str(val)})"
         if numeric_coeff == 1:
             parts.append(f"+ {val_str}")
         elif numeric_coeff == -1:
@@ -372,6 +392,13 @@ def _coeff_to_formula_str(c):
         if power == 1:
             return f"W6j({args_str})"
         return f"W6j({args_str}, {power})"
+
+    elif typ == "chirality":
+        # λ(a, b, c): the sign of a vertex flip (ribbon_reducer.py),
+        # evaluated by orientation.vertex_phase in the formula namespace.
+        fixed = c.get("fixed", {})
+        args_str = ", ".join(_arg_str(fixed.get(k)) for k in ("a", "b", "c"))
+        return f"chirality({args_str})"
 
     return "1"
 

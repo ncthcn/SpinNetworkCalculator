@@ -14,6 +14,7 @@
 #     You should have received a copy of the GNU General Public License
 #     along with this program.  If not, see <https://www.gnu.org/licenses/>.
 
+import math
 import networkx as nx
 from typing import Optional, List
 from src.api import UnitArg
@@ -103,6 +104,34 @@ def edge_triangle_range(nx_graph, label, args: Optional[List[UnitArg]] = None):
     return (j_min, j_max)
 
 
+# Map an edge-value range back to a range for the one free symbol inside the
+# edge's label.  Example: label = m - 1 + 0.5, edge range (0.5, 2.5)
+#   -> m - 0.5 in [0.5, 2.5]  ->  m in [1.0, 3.0].
+# Only labels LINEAR in the symbol are supported (coef * symbol + const).
+#   label_expr : sympy expression, the edge label with numeric parts filled in
+#   symbol     : the sympy Symbol being scanned
+#   edge_rng   : (j_min, j_max) from edge_triangle_range() for that edge
+# Returns (s_min, s_max) as floats.
+def symbol_range_from_label(label_expr, symbol, edge_rng):
+    import sympy as sp
+
+    poly = sp.Poly(label_expr, symbol)
+    if poly.degree() != 1:
+        raise ValueError(f"Label {label_expr} is not linear in {symbol}")
+    coef, const = (float(c) for c in poly.all_coeffs())  # [coef, const]
+    j_min, j_max = edge_rng
+    # Invert  j = coef * s + const; a negative coef swaps the bounds.
+    if coef == 0:
+        raise ValueError(f"Label {label_expr} has zero coefficient for {symbol}")
+    if coef > 0:
+        s_min = (j_min - const) / coef
+        s_max = (j_max - const) / coef
+    else:
+        s_min = (j_max - const) / coef
+        s_max = (j_min - const) / coef
+    return (s_min, s_max)
+
+
 # Expands a (j_min, j_max) range from edge_triangle_range() into the list of
 # individual half-integer spin values, stepping by 1 (the coupling step for
 # a fixed pair of other edges — j and j+1 both satisfy the same triangle).
@@ -123,9 +152,11 @@ def spin_values_in_range(j_min, j_max, step=1.0):
 # Returns a list of node-lists, each representing one cycle.
 # For planar graphs, uses the full planar embedding (enumerates all faces,
 # which gives a richer set than a cycle basis alone).
-# For non-planar graphs, falls back to minimum cycle basis — the reduction
-# algorithm (F-moves, triangle reductions) only needs a list of cycles and
-# is agnostic to how they were found.
+# For non-planar graphs, falls back to a minimum cycle basis. Those cycles
+# are NOT faces, and the reduction moves (F-moves, triangle reductions) are
+# face identities, so reducing them gives wrong values: reduce_all_cycles()
+# therefore never gets here with a non-planar graph -- it hands such graphs
+# to ribbon_reducer.py, which turns cycles into faces by flipping vertices.
 def list_face_cycles(G):
     is_planar, certificate = nx.check_planarity(G)
     if not is_planar:
@@ -346,6 +377,26 @@ def to_doubled(x):
 # a=2, b=1, d=2, c=1 it returned 1..3 where the true support is 0..2, silently
 # dropping the F=0 term from every norm.
 #
+# Builds a Python-expression string combining two range-bound sources
+# (either a label name, substituted at eval() time, or a literal number).
+# Shared by f_range_with_symbolic (building a single F-move's bound) and
+# merge_f_ranges (intersecting two F-moves' bounds after a Kronecker
+# constraint identifies their summation variables).
+def build_expr(op, x, y):
+    x_str = str(x)
+    y_str = str(y)
+    if op == "abs_diff":
+        return f"abs({x_str} - ({y_str}))"
+    elif op == "sum":
+        return f"{x_str} + {y_str}"
+    elif op == "max":
+        return f"max({x_str}, {y_str})"
+    elif op == "min":
+        return f"min({x_str}, {y_str})"
+    else:
+        return f"{op}({x_str}, {y_str})"
+
+
 # Returns None if the parity of the two conditions is inconsistent (no valid F).
 # All arguments must be numeric; use f_range_with_symbolic for mixed cases.
 def f_range_symbolic(a, b, d, c):
@@ -390,14 +441,27 @@ def f_range_with_symbolic(a, b, d, c, known_ranges=None):
 
     def get_value_range(x):
         # Return (min, max) in doubled units for a label.
-        # For unknowns, fall back to a conservative [0, 40] (j up to 20).
+        #
+        # For a label whose value truly isn't known yet (a free network
+        # argument, or an F-variable not yet in known_ranges), the honest
+        # bound is [0, inf] -- NOT a finite guess. A finite placeholder here
+        # (this used to be [0, 40], i.e. j up to 20) would make the interval
+        # arithmetic below conclude "infeasible" for perfectly valid F-moves
+        # whose true range depends on a free variable's eventual value,
+        # discarding the correct *symbolic* Fmin/Fmax expression built below
+        # in favour of a hard-coded numeric one -- silently truncating any
+        # network evaluated at spin > 20. Using inf here only weakens the
+        # (best-effort) early-elimination check and the nested-range hint
+        # fed to later F-moves; it never reaches a runtime Sum bound, since
+        # the runtime bound always comes from the symbolic_Fmin/symbolic_Fmax
+        # expressions once symbolic=True (see the unit note below).
         if is_numeric_label(x):
             doubled = to_doubled(x)
             return (doubled, doubled)
         elif x in known_ranges:
             return known_ranges[x]
         else:
-            return (0, 40)
+            return (0, math.inf)
 
     a_min, a_max = get_value_range(a)
     b_min, b_max = get_value_range(b)
@@ -425,20 +489,6 @@ def f_range_with_symbolic(a, b, d, c, known_ranges=None):
 
     if fmin > fmax:
         return None
-
-    def build_expr(op, x, y):
-        x_str = str(x)
-        y_str = str(y)
-        if op == "abs_diff":
-            return f"abs({x_str} - ({y_str}))"
-        elif op == "sum":
-            return f"{x_str} + {y_str}"
-        elif op == "max":
-            return f"max({x_str}, {y_str})"
-        elif op == "min":
-            return f"min({x_str}, {y_str})"
-        else:
-            return f"{op}({x_str}, {y_str})"
 
     # IMPORTANT — units.  The integer Fmin/Fmax above are in DOUBLED units
     # (get_value_range doubles numeric labels), because they feed the
@@ -487,6 +537,61 @@ def f_range_with_symbolic(a, b, d, c, known_ranges=None):
     }
 
 
+# Intersects two summation ranges for the SAME variable -- used when a
+# Kronecker constraint identifies two different F-moves' summation
+# variables (norm_reducer.apply_kroneckers). Must preserve any symbolic
+# bound rather than collapsing to the internal numeric Fmin/Fmax estimate:
+# that estimate can be math.inf for a not-yet-resolved dependency (see
+# get_value_range above), and embedding inf as a literal runtime Sum bound
+# would make the final evaluation loop forever instead of terminating.
+# Returns None if the two ranges are numerically proven disjoint.
+def merge_f_ranges(old_rng, rng):
+    Fmin = max(old_rng["Fmin"], rng["Fmin"])
+    Fmax = min(old_rng["Fmax"], rng["Fmax"])
+    if Fmin > Fmax:
+        return None
+
+    parity = old_rng.get("parity", rng.get("parity"))
+    is_symbolic = old_rng.get("symbolic", False) or rng.get("symbolic", False)
+
+    if not is_symbolic:
+        return {"Fmin": Fmin, "Fmax": Fmax, "parity": parity}
+
+    def bound_source(one_rng, key):
+        expr_key = "symbolic_" + key
+        if expr_key in one_rng:
+            return one_rng[expr_key]
+        # No symbolic expression on this side: fall back to its literal
+        # value, converted from doubled units to ordinary spin units.
+        value = one_rng[key]
+        if math.isinf(value):
+            return "float('inf')"
+        spin_value = value / 2
+        if spin_value == int(spin_value):
+            return str(int(spin_value))
+        return str(spin_value)
+
+    fmin_expr = build_expr(
+        "max", bound_source(old_rng, "Fmin"), bound_source(rng, "Fmin")
+    )
+    fmax_expr = build_expr(
+        "min", bound_source(old_rng, "Fmax"), bound_source(rng, "Fmax")
+    )
+    depends_on = sorted(
+        set(old_rng.get("depends_on", [])) | set(rng.get("depends_on", []))
+    )
+
+    return {
+        "Fmin": Fmin,
+        "Fmax": Fmax,
+        "parity": parity,
+        "symbolic": True,
+        "symbolic_Fmin": fmin_expr,
+        "symbolic_Fmax": fmax_expr,
+        "depends_on": depends_on,
+    }
+
+
 # When F-moves are nested (one F-variable appears in the range of another),
 # we can tighten bounds by iterating outermost-first and recording each
 # variable's numeric range as it is resolved. Returns {var: (Fmin, Fmax)}.
@@ -495,7 +600,7 @@ def compute_nested_ranges(summation_variables, all_ranges_info):
 
     for var in summation_variables:
         if var not in all_ranges_info:
-            known_ranges[var] = (0, 40)
+            known_ranges[var] = (0, math.inf)
             continue
 
         range_info = all_ranges_info[var]

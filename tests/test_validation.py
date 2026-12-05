@@ -591,7 +591,8 @@ class TestSignConvention:
     """
     The modulus is a property of the NORM, not of formula evaluation.
 
-    Individual factors (theta, delta, the (-1)^... prefactors) carry signs
+    Individual factors (delta, the (-1)^... prefactors -- which include the
+    sign of every whole theta, theta() itself being a magnitude) carry signs
     that cancel against each other during the summation, so they must keep
     those signs all the way through. abs() is therefore applied exactly once,
     at the very end, by Formula.evaluate_numeric() / evaluate_batch() in
@@ -606,9 +607,20 @@ class TestSignConvention:
         assert formula_ev.evaluate("-5.0") == pytest.approx(-5.0)
 
     def test_theta_keeps_its_negative_sign_through_the_evaluator(self, formula_ev):
-        """theta(1,1,1) = -24, and the evaluator must report -24, not +24."""
-        assert formula_ev.evaluate("theta(1,1,1)") == pytest.approx(-24.0, rel=1e-12)
-        # Consistent with the direct symbol call.
+        """
+        The whole theta network θ(1,1,1) = -24, and the evaluator must report
+        -24, not +24.
+
+        Inside a formula, theta() is the MAGNITUDE |Θ| and a whole theta's
+        sign (-1)^(a+b+c) is written as its own factor -- see the module
+        docstring of spin_evaluator.py for why (merging thetas by power used
+        to delete that sign). So the whole theta is spelled out here as
+        sign times magnitude.
+        """
+        whole = formula_ev.evaluate("(-1)**round(1 + 1 + 1) * theta(1,1,1)")
+        assert whole == pytest.approx(-24.0, rel=1e-12)
+        assert formula_ev.evaluate("theta(1,1,1)") == pytest.approx(24.0, rel=1e-12)
+        # Consistent with the direct symbol call, which is the signed θ.
         assert reference_theta(1.0, 1.0, 1.0) == pytest.approx(-24.0)
 
     def test_signs_cancel_rather_than_being_discarded_early(self, formula_ev):
@@ -617,10 +629,14 @@ class TestSignConvention:
         positive. Taking abs() per factor would give the same answer here but
         the wrong one as soon as a sum of mixed-sign terms is involved.
         """
-        both = formula_ev.evaluate("theta(1,1,1) * theta(1,1,1)")
+        both = formula_ev.evaluate(
+            "(-1)**round(3) * theta(1,1,1) * (-1)**round(3) * theta(1,1,1)"
+        )
         assert both == pytest.approx(576.0, rel=1e-12)
 
-        mixed = formula_ev.evaluate("theta(1,1,1) + theta(1,1,2)")
+        mixed = formula_ev.evaluate(
+            "(-1)**round(3) * theta(1,1,1) + (-1)**round(4) * theta(1,1,2)"
+        )
         # -24 + 30 = 6; discarding signs first would give 54.
         assert mixed == pytest.approx(6.0, rel=1e-12)
 

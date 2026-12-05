@@ -151,6 +151,7 @@ def calculate_probability(
         formula_delta = Graph(added_nx).evaluate_symbolic()
         delta_str = formula_delta._formula_string
     else:
+        formula_delta = None
         delta_str = "1"
 
     # --- Delta/Theta factor from reconnection triplets and consumed ends -
@@ -158,12 +159,24 @@ def calculate_probability(
 
     # --- Combine into a single expression; safe_div avoids raising on a --
     # --- denominator that is exactly (and physically meaningfully) zero --
+    # This flattened string is kept only for save()/load() and as the
+    # backend='multiprocessing' fallback -- see Formula._from_components()
+    # for why evaluate_numeric()/evaluate_batch() use formula_out/
+    # formula_in/formula_delta's own _terms instead of this string by
+    # default (the flattened, un-factored nested-Sum form is exponential
+    # in the number of F-variables and can take hours at large spin).
     combined = (
         f"safe_div(({formula_out._formula_string}) * ({extra_str}), "
         f"({formula_in._formula_string}) * ({delta_str}))"
     )
 
-    return Formula._from_string(combined)
+    return Formula._from_components(
+        combined,
+        numerator_formula=formula_out,
+        numerator_extra=extra_str,
+        denominator_formula=formula_in,
+        denominator_extra_formula=formula_delta,
+    )
 
 
 # ---------------------------------------------------------------------------

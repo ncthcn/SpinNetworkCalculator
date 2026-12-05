@@ -18,6 +18,7 @@
 Unit tests for improved symbolic range tracking
 """
 
+import math
 import unittest
 from src.utils import f_range_with_symbolic, compute_nested_ranges
 
@@ -119,26 +120,29 @@ class TestImprovedRanges(unittest.TestCase):
         self.assertLessEqual(rng["Fmax"], 8)
 
     def test_range_tightening_reduces_iterations(self):
-        """Test that known ranges can provide tighter bounds"""
-        # Range with unknown F_1 (uses default [0,40])
-        rng_unknown = f_range_with_symbolic("F_1", "F_2", 1, 1, known_ranges={})
+        """Test that known ranges give a finite bound where an unresolved
+        dependency is honestly unbounded.
 
-        # Range with known F_1 and F_2
+        With both F_1 and F_2 unresolved, get_value_range has no basis for
+        any finite guess -- the correct answer is [0, inf] (see
+        utils.get_value_range's docstring on why a finite placeholder like
+        the old [0, 40] silently truncated large-spin networks). Providing
+        known_ranges for both must resolve this internal numeric estimate
+        to a finite value again.
+        """
+        # Both F_1 and F_2 unresolved: no finite bound can be proven.
+        rng_unknown = f_range_with_symbolic("F_1", "F_2", 1, 1, known_ranges={})
+        self.assertTrue(math.isinf(rng_unknown["Fmax"]))
+
+        # Range with known F_1 and F_2: fully resolved, so finite again.
         known_ranges = {"F_1": (0, 4), "F_2": (2, 6)}
         rng_known = f_range_with_symbolic("F_1", "F_2", 1, 1, known_ranges=known_ranges)
+        self.assertFalse(math.isinf(rng_known["Fmax"]))
 
-        # Calculate iteration counts
-        unknown_count = (rng_unknown["Fmax"] - rng_unknown["Fmin"]) // 2 + 1
         known_count = (rng_known["Fmax"] - rng_known["Fmin"]) // 2 + 1
-
-        # Known range should have same or fewer iterations
-        self.assertLessEqual(known_count, unknown_count)
-
         print("\nIteration comparison:")
-        print(f"  Unknown ranges: {unknown_count} iterations")
+        print("  Unknown ranges: unbounded (no finite estimate possible)")
         print(f"  Known ranges: {known_count} iterations")
-        if known_count < unknown_count:
-            print(f"  Reduction: {(1 - known_count/unknown_count)*100:.1f}%")
 
 
 class TestRangeSymbolicExpressions(unittest.TestCase):
