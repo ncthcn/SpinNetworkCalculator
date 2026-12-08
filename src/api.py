@@ -46,14 +46,15 @@ Formula     – symbolic norm expression; supports numeric evaluation and saving
 
 Jupyter / GUI note
 ------------------
-The display() and modify() methods open Tkinter windows.  In Jupyter you
-must first run  %gui tk  in a cell to hand the event loop to Tkinter.
-In a plain Python script no special setup is needed.
+display(), modify(), transition_to() and new_network() open Tkinter
+windows.  Each window runs in its own Python process (scripts/gui_runner.py),
+so no  %gui tk  is needed in Jupyter, and a Tk crash cannot kill the kernel.
 """
 
 from __future__ import annotations
 
 import copy
+import math
 import os
 import re
 import sys
@@ -152,6 +153,86 @@ def _load_graphml(path: str) -> nx.MultiGraph:
             attrs["pos"] = fallback_pos[node]
 
     return graph
+
+
+def _is_xy(pos) -> bool:
+    """True if `pos` is a 2-element sequence (tuple, list or numpy array)."""
+    try:
+        return len(pos) == 2 and not isinstance(pos, str)
+    except TypeError:
+        return False
+
+
+def _gui_copy(graph: nx.MultiGraph) -> nx.MultiGraph:
+    """
+    Copy of `graph` whose positions are pixel-sized, for the Tkinter GUIs.
+
+    The GUIs draw x / y as pixels.  A layout in [-1, 1] (e.g. from
+    nx.kamada_kawai_layout) would be squeezed into a few pixels, so a
+    drawing smaller than 50 units is scaled up to fit an 800 x 600 box.
+    The scale is uniform and positive, so the cyclic order of edges at
+    every vertex -- and hence every orientation sign -- is unchanged.
+    """
+    g = graph.copy()
+    points = {n: tuple(float(v) for v in d["pos"])
+              for n, d in g.nodes(data=True) if _is_xy(d.get("pos"))}
+    if not points:
+        return g
+    # Store plain tuples: _save_graphml writes x / y (which the GUIs read)
+    # only for tuple/list positions, not for numpy arrays.
+    for n, p in points.items():
+        g.nodes[n]["pos"] = p
+    xs = [p[0] for p in points.values()]
+    ys = [p[1] for p in points.values()]
+    extent = max(max(xs) - min(xs), max(ys) - min(ys))
+    if extent >= 50:
+        return g  # already pixel-sized: leave the user's drawing alone
+    scale = 600.0 / (extent or 1.0)
+    for n, (x, y) in points.items():
+        g.nodes[n]["pos"] = (100 + (x - min(xs)) * scale, 100 + (y - min(ys)) * scale)
+    return g
+
+
+def _run_gui(tool: str, path: str) -> int:
+    """
+    Open one Tkinter GUI in a child Python process and wait for it to close.
+
+    The GUI must not run inside the Jupyter kernel: on macOS, repeatedly
+    creating / destroying tk.Tk() in one process leaves Tk holding a pointer
+    to a freed interpreter, and the kernel segfaults (see gui_runner.py).
+    Data goes in and out through the .graphml file at `path`.
+
+    Parameters
+    ----------
+    tool : str
+        "inspect", "modify", "transition" or "new" (see gui_runner.py).
+    path : str
+        Graph file handed to the tool.
+
+    Returns
+    -------
+    int
+        The child's exit code (0 = normal close; negative = killed by a
+        signal, e.g. -11 for a segfault).  Callers check their output files
+        rather than trusting this code: Tk can crash *after* a save.
+    """
+    import subprocess
+    import warnings
+
+    runner = os.path.join(_ROOT_DIR, "scripts", "gui_runner.py")
+    # sys.executable = the Python running this kernel, so the child sees the
+    # same installed packages.  Output is captured and re-printed so that it
+    # appears in the notebook rather than in the Jupyter server's terminal.
+    result = subprocess.run(
+        [sys.executable, runner, tool, path], capture_output=True, text=True
+    )
+    if result.stdout:
+        print(result.stdout, end="")
+    if result.stderr:
+        print(result.stderr, end="", file=sys.stderr)
+    if result.returncode != 0:
+        warnings.warn(f"GUI '{tool}' exited with code {result.returncode}")
+    return result.returncode
 
 
 def _save_graphml(graph: nx.MultiGraph, path: str) -> None:
@@ -261,6 +342,27 @@ def _atomic_label_tokens(label_str: str) -> List[str]:
     # then optionally a run of primes ("'").  Numbers and operators between
     # identifiers are skipped automatically because they cannot start a match.
     return re.findall(r"[A-Za-z_][A-Za-z0-9_]*'*", label_str)
+
+
+def _float_to_log(value: float) -> Tuple[float, float]:
+    """A float as (sign, log|value|), natural log; 0 -> (0.0, -inf)."""
+    if math.isnan(value):
+        return math.nan, math.nan
+    if value == 0.0:
+        return 0.0, -math.inf
+    return math.copysign(1.0, value), math.log(abs(value))
+
+
+def _log_to_float(sign: float, log_abs: float) -> float:
+    """Back from (sign, log|value|): sign * e^log_abs, ±inf past float64."""
+    if sign == 0.0:
+        return 0.0
+    if math.isnan(sign) or math.isnan(log_abs):
+        return math.nan
+    try:
+        return sign * math.exp(log_abs)
+    except OverflowError:  # math.exp raises instead of returning inf
+        return sign * math.inf
 
 
 def _resolve_atomic_values(variables: dict, needed: List[str]) -> dict:
@@ -416,6 +518,17 @@ class Formula:
     save(..., 'pdf'), because the original coefficient terms are not stored
     in the text file.
     """
+
+    # What the reduction-order search did (reduction_order.py): a dict with
+    # "trials", "chosen", "fixed_cost", "cost", "failed". Set by
+    # Graph.evaluate_symbolic(); None for any other Formula. A class
+    # attribute, so Formulas built without __init__ (load(), pickles) have it.
+    reduction_info: Optional[dict] = None
+
+    # Equivalent canonical term lists of the same norm (other reduction
+    # orders), _terms first; None when there is only _terms. See
+    # _terms_value(). Class attribute for the same reason as reduction_info.
+    _order_candidates: Optional[List[list]] = None
 
     def __init__(
         self,
@@ -645,10 +758,7 @@ class Formula:
                     evaluator, variables if variables else None
                 )
             elif self._terms is not None and evaluator.backend == "serial":
-                result = evaluator.evaluate_terms(
-                    self._terms,
-                    variables=variables if variables else None,
-                )
+                result = self._terms_value(evaluator, variables if variables else None)
             else:
                 result = evaluator.evaluate(
                     self._formula_string,
@@ -674,6 +784,7 @@ class Formula:
         args_list: List[List[UnitArg]],
         backend: str = "auto",
         max_two_j: int = 200,
+        log: bool = False,
     ) -> List[float]:
         """
         Evaluate the formula for multiple sets of spin values in one call.
@@ -691,6 +802,11 @@ class Formula:
             See evaluate_numeric() for details.
         max_two_j : int, optional
             See evaluate_numeric() for details.
+        log : bool, optional
+            Return log|value| (natural log; -inf for 0) instead of |value|.
+            Computed in log space, so it is finite even for a norm beyond
+            float64's 1.8e308 (e.g. ‖n2zw‖ at X = 30): for scans that
+            combine norms into probabilities themselves (scan_cache).
 
         Returns
         -------
@@ -749,13 +865,29 @@ class Formula:
         # Initialise once and reuse across all entries — avoids repeated
         # wigxjpf table allocation, which is the expensive part
         evaluator = FormulaEvaluator(max_two_j=max_two_j, backend=backend)
+        if log:
+            try:
+                if evaluator.backend == "serial":
+                    pairs = [self._log_value(evaluator, v) for v in variable_sets]
+                else:
+                    pairs = [
+                        _float_to_log(x)
+                        for x in evaluator.evaluate_many(
+                            self._formula_string, variable_sets
+                        )
+                    ]
+            finally:
+                evaluator.cleanup()
+            # The log of the absolute value: the sign is dropped (abs() at
+            # the boundary, as below).
+            return [log_abs for _sign, log_abs in pairs]
         try:
             # See evaluate_numeric() above for why the terms-based path is
             # preferred when available.
             if self._components is not None and evaluator.backend == "serial":
                 signed = self._evaluate_components_many(evaluator, variable_sets)
             elif self._terms is not None and evaluator.backend == "serial":
-                signed = evaluator.evaluate_terms_many(self._terms, variable_sets)
+                signed = self._terms_values(evaluator, variable_sets)
             else:
                 signed = evaluator.evaluate_many(self._formula_string, variable_sets)
         finally:
@@ -934,57 +1066,96 @@ class Formula:
         ]
         return formula
 
+    def _terms_value(self, evaluator, variables: Optional[dict]) -> float:
+        """
+        SIGNED value from the coefficient terms (serial fast path).
+
+        With several equivalent reduction orders (_order_candidates), the
+        one whose contraction is cheapest at THESE spins is evaluated
+        (spin_evaluator.cheapest_terms): the best order depends on the
+        spins, and choosing costs only milliseconds.
+        """
+        from src.spin_evaluator import cheapest_terms
+
+        terms = self._terms
+        if self._order_candidates:
+            terms = cheapest_terms(self._order_candidates, variables)
+        return evaluator.evaluate_terms(terms, variables=variables)
+
+    def _terms_values(
+        self, evaluator, variable_sets: List[Optional[dict]]
+    ) -> List[float]:
+        """Batch form of _terms_value(): the order is chosen per point."""
+        if not self._order_candidates:
+            return evaluator.evaluate_terms_many(self._terms, variable_sets)
+        return [self._terms_value(evaluator, v) for v in variable_sets]
+
+    def _log_value(
+        self, evaluator, variables: Optional[dict]
+    ) -> Tuple[float, float]:
+        """
+        (sign, log|value|), natural log, of this formula at one point.
+
+        From the terms when there are any (never overflows, see
+        spin_evaluator.evaluate_terms_log); for a formula loaded from text,
+        the log of the float value (only small factors such as the
+        numerator_extra of a probability take that path).
+        """
+        if self._components is not None:
+            return self._components_log(evaluator, variables)
+        if self._terms is not None:
+            from src.spin_evaluator import cheapest_terms
+
+            terms = self._terms
+            if self._order_candidates:
+                terms = cheapest_terms(self._order_candidates, variables)
+            return evaluator.evaluate_terms_log(terms, variables)
+        value = evaluator.evaluate(self._formula_string, variables=variables)
+        return _float_to_log(value)
+
+    def _components_log(
+        self, evaluator, variables: Optional[dict]
+    ) -> Tuple[float, float]:
+        """
+        (sign, log|P|) for a Formula built by _from_components():
+        P = (num * extra) / (den * den_extra) as a sum and difference of
+        logs. The norms themselves may be far beyond float64 (‖n2zw‖ ~
+        10^264 at X=30, with a prefactor 10^309), but P fits: only the
+        final exp has to. A zero denominator gives P = 0 (physically
+        forbidden state, same convention as safe_div).
+        """
+        comp = self._components
+        sign, log_p = 1.0, 0.0
+        for role in ("numerator_formula", "numerator_extra",
+                     "denominator_formula", "denominator_extra_formula"):
+            part = comp[role]
+            if part is None or (isinstance(part, str) and part == "1"):
+                continue
+            if isinstance(part, str):  # numerator_extra is formula text
+                s, lg = _float_to_log(evaluator.evaluate(part, variables=variables))
+            else:
+                s, lg = part._log_value(evaluator, variables)
+            if role.startswith("denominator"):
+                if s == 0.0:
+                    return 0.0, -math.inf
+                lg = -lg
+            sign *= s
+            log_p += lg
+        return sign, log_p
+
     def _evaluate_components(self, evaluator, variables: Optional[dict]) -> float:
         """Fast path for a Formula built by _from_components(): evaluate
         each sub-Formula via its own _terms instead of the flattened
-        formula_string, then recombine. Returns the SIGNED ratio (same
-        convention as evaluate()/evaluate_terms(); abs() is applied by the
-        caller)."""
-
-        def sub_value(sub_formula: Optional["Formula"]) -> float:
-            if sub_formula is None:
-                return 1.0
-            if sub_formula._terms is not None:
-                return evaluator.evaluate_terms(sub_formula._terms, variables=variables)
-            return evaluator.evaluate(sub_formula._formula_string, variables=variables)
-
-        comp = self._components
-        numerator = sub_value(comp["numerator_formula"])
-        extra = comp["numerator_extra"]
-        if extra not in (None, "1"):
-            numerator *= evaluator.evaluate(extra, variables=variables)
-
-        denominator = sub_value(comp["denominator_formula"])
-        if comp["denominator_extra_formula"] is not None:
-            denominator *= sub_value(comp["denominator_extra_formula"])
-
-        return 0.0 if denominator == 0.0 else numerator / denominator
+        formula_string, then recombine in log space (_components_log).
+        Returns the SIGNED ratio (same convention as
+        evaluate()/evaluate_terms(); abs() is applied by the caller)."""
+        return _log_to_float(*self._components_log(evaluator, variables))
 
     def _evaluate_components_many(
         self, evaluator, variable_sets: List[Optional[dict]]
     ) -> List[float]:
         """Batch form of _evaluate_components(); see that method."""
-        n = len(variable_sets)
-
-        def sub_values(sub_formula: Optional["Formula"]) -> List[float]:
-            if sub_formula is None:
-                return [1.0] * n
-            if sub_formula._terms is not None:
-                return evaluator.evaluate_terms_many(sub_formula._terms, variable_sets)
-            return evaluator.evaluate_many(sub_formula._formula_string, variable_sets)
-
-        comp = self._components
-        numerator = sub_values(comp["numerator_formula"])
-        if comp["numerator_extra"] not in (None, "1"):
-            extra = evaluator.evaluate_many(comp["numerator_extra"], variable_sets)
-            numerator = [a * b for a, b in zip(numerator, extra)]
-
-        denominator = sub_values(comp["denominator_formula"])
-        if comp["denominator_extra_formula"] is not None:
-            extra = sub_values(comp["denominator_extra_formula"])
-            denominator = [a * b for a, b in zip(denominator, extra)]
-
-        return [0.0 if d == 0.0 else n / d for n, d in zip(numerator, denominator)]
+        return [self._evaluate_components(evaluator, v) for v in variable_sets]
 
     def __repr__(self) -> str:
         source = "loaded from file" if self._terms is None else "from graph"
@@ -1049,6 +1220,10 @@ class Graph:
 
         # True means the graph changed since the last evaluate_symbolic() call
         self._dirty: bool = True
+
+        # The order_trials the cached formula was built with: a call with
+        # another value recomputes it.
+        self._formula_trials: Optional[int] = None
 
         # Populated by _update_args(); one entry per symbolic edge label
         self._args: List[UnitArg] = []
@@ -1329,47 +1504,59 @@ class Graph:
 
     def display(self) -> None:
         """
-        Open a read-only visual inspector for this graph.
+        Open a visual inspector for this graph.
 
-        Launches the GraphInspector Tkinter GUI.  The call blocks until the
-        user closes the inspector window.  The graph is NOT modified.
-
-        Note: In Jupyter, run  %gui tk  in a cell before calling this.
+        Launches the GraphInspector Tkinter GUI in a separate process (see
+        _run_gui).  The call blocks until the user closes the inspector
+        window.  Structure and labels are NOT modified, but nodes the user
+        dragged keep their new "pos" (and the formula cache is invalidated,
+        since vertex orientations are derived from positions).
         """
-        import tkinter as tk
-        from scripts.inspect_graph import GraphInspector  # type: ignore
+        import json
 
         # Save to a temp file so GraphInspector (which expects a path) can load it
         with tempfile.NamedTemporaryFile(suffix=".graphml", delete=False) as f:
             temp_path = f.name
+        pos_path = temp_path + ".pos.json"  # written by the GUI on close
         try:
-            _save_graphml(self._nx_graph, temp_path)
-            root = tk.Tk()
-            GraphInspector(root, temp_path)
-            root.mainloop()
+            _save_graphml(_gui_copy(self._nx_graph), temp_path)
+            _run_gui("inspect", temp_path)
+            if not os.path.exists(pos_path):
+                return  # nothing was moved
+            with open(pos_path) as f:
+                # {"<node id as string>": [x, y], ...}
+                new_pos = json.load(f)
         finally:
             os.unlink(temp_path)  # always clean up, even if an exception occurs
+            if os.path.exists(pos_path):
+                os.unlink(pos_path)
+
+        # JSON keys are strings, but node ids may be int or str: map
+        # str(id) -> real id once (O(V)), then look each key up in O(1).
+        by_str = {str(n): n for n in self._nx_graph.nodes}
+        for key, (x, y) in new_pos.items():
+            node = by_str.get(key)
+            if node is not None:  # ignore unknown ids rather than crash
+                self._nx_graph.nodes[node]["pos"] = (x, y)
+
+        # Positions changed: orientations (and so the formula) may differ
+        self._dirty = True
+        self._formula = None
 
     def modify(self) -> None:
         """
         Open an interactive editor for this graph.
 
-        Launches the GraphModifier Tkinter GUI.  The call blocks until the
-        user saves and closes the editor.  The graph is updated in-place
-        with any changes the user made, and the formula cache is invalidated.
-
-        Note: In Jupyter, run  %gui tk  in a cell before calling this.
+        Launches the GraphModifier Tkinter GUI in a separate process (see
+        _run_gui).  The call blocks until the user saves and closes the
+        editor.  The graph is updated in-place with any changes the user
+        made, and the formula cache is invalidated.
         """
-        import tkinter as tk
-        from scripts.modify_graph import GraphModifier  # type: ignore
-
         with tempfile.NamedTemporaryFile(suffix=".graphml", delete=False) as f:
             temp_path = f.name
         try:
-            _save_graphml(self._nx_graph, temp_path)
-            root = tk.Tk()
-            GraphModifier(root, temp_path)
-            root.mainloop()
+            _save_graphml(_gui_copy(self._nx_graph), temp_path)
+            _run_gui("modify", temp_path)
             # Reload the (potentially modified) graph from the temp file
             self._nx_graph = _load_graphml(temp_path)
         finally:
@@ -1399,14 +1586,15 @@ class Graph:
     # Evaluation
     # ------------------------------------------------------------------
 
-    def evaluate_symbolic(self) -> Formula:
+    def evaluate_symbolic(self, order_trials: Optional[int] = None) -> Formula:
         """
         Run the full symbolic reduction pipeline and return a Formula.
 
         This is the most expensive operation in the library.  It performs:
           1. Triangular inequality validation
           2. Open-edge gluing (creating the theta/closed graph)
-          3. F-moves and triangle reductions  (graph_reducer.py)
+          3. F-moves and triangle reductions  (graph_reducer.py), in the
+             cheapest of several reduction orders (reduction_order.py)
           4. Kronecker delta simplifications   (norm_reducer.py)
           5. 6j → Wigner 6j expansion
           6. Canonicalisation (24-fold tetrahedral 6j symmetry, sorting)
@@ -1414,6 +1602,15 @@ class Graph:
         The result is cached.  Calling this again on an unchanged graph
         returns the cached Formula instantly.  The cache is invalidated
         by modify() and set_args().
+
+        Parameters
+        ----------
+        order_trials : int, optional
+            Most reduction orders to try (default
+            reduction_order.DEFAULT_TRIALS); 1 = the fixed order only.
+            Every order gives the same value, but not the same formula: the
+            cheapest makes evaluate_numeric() faster (up to ~100x on large
+            networks). formula.reduction_info says what the search did.
 
         Returns
         -------
@@ -1425,18 +1622,17 @@ class Graph:
         ValueError
             If the graph violates the triangular inequality.
         """
-        if not self._dirty and self._formula is not None:
-            return self._formula  # return the cached result
-
         # Lazy imports keep module load time short
         from src.gluer import glue_open_edges
-        from src.graph_reducer import reduce_all_cycles
-        from src.norm_reducer import (
-            apply_kroneckers,
-            canonicalise_terms,
-            expand_6j_symbolic,
-        )
+        from src.norm_reducer import canonicalise_terms
+        from src.reduction_order import DEFAULT_TRIALS, search_reduction_order
         from src.utils import check_triangular_condition
+
+        trials = DEFAULT_TRIALS if order_trials is None else order_trials
+        # getattr: a Graph unpickled from before _formula_trials existed
+        cached_trials = getattr(self, "_formula_trials", None)
+        if not self._dirty and self._formula is not None and cached_trials == trials:
+            return self._formula  # return the cached result
 
         # Step 1: validate the graph
         check_triangular_condition(self._nx_graph)
@@ -1444,36 +1640,26 @@ class Graph:
         # Step 2: glue open edges to form the closed theta graph
         glued = glue_open_edges(self._nx_graph)
 
-        # Step 3: apply F-moves and triangle reductions.
-        # Returns a list of "term" dicts, each with keys "graph" and "coeffs".
-        terms = reduce_all_cycles(glued)
-
-        # Step 4: apply Kronecker delta substitutions.
-        # Terms that reduce to zero return None and are discarded.
-        clean_terms = []
-        for t in terms:
-            result = apply_kroneckers(t)
-            if result is not None:
-                clean_terms.append(result)
-
-        # Step 5: expand compact 6j symbols to full Wigner 6j form
-        for term in clean_terms:
-            expanded_coeffs = []
-            for coeff in term["coeffs"]:
-                if isinstance(coeff, dict) and coeff.get("type") == "6j":
-                    expanded_coeffs.extend(expand_6j_symbolic(coeff))
-                else:
-                    expanded_coeffs.append(coeff)
-            term["coeffs"] = expanded_coeffs
+        # Steps 3-5: reduce (F-moves, triangles, ...), apply the Kronecker
+        # deltas and expand the 6j symbols -- once per reduction order tried.
+        # The cheapest orders are kept: equivalent formulas, cheapest first.
+        # Terms that reduce to zero are discarded.
+        candidates, info = search_reduction_order(glued, trials=trials)
 
         # Step 6: canonicalise. NOTE: norm_reducer applies the 24-element
         # tetrahedral symmetry group of the 6j symbol (column permutations
         # and upper/lower swaps), NOT Regge's additional 72-element group.
-        canon_terms = canonicalise_terms(clean_terms)
+        canon = [canonicalise_terms(terms) for terms in candidates]
 
-        # Build the Formula, passing the names of the graph's free variables
+        # Build the Formula from the cheapest order, passing the names of
+        # the graph's free variables. The other orders go along: at each
+        # spin point the evaluator uses the cheapest one at those spins.
         free_labels = [a.label for a in self._args]
-        self._formula = Formula(canon_terms, free_labels)
+        self._formula = Formula(canon[0], free_labels)
+        self._formula.reduction_info = info
+        if len(canon) > 1:
+            self._formula._order_candidates = canon
+        self._formula_trials = trials
         self._dirty = False
 
         return self._formula
@@ -1625,6 +1811,13 @@ class SpinNetwork:
         self._children: List[Transition] = []
         # Short unique ID used in display and __repr__
         self._id: str = uuid.uuid4().hex[:8]
+        # Pending (uncommitted) open-end operations, set only by split().
+        # A pending network is NOT in the genealogy tree: it remembers the
+        # committed network it came from (_pending_base) and the ops applied
+        # so far (_pending_ops).  The next contract()/apply() replays these
+        # ops plus its own on _pending_base, as ONE transition.
+        self._pending_base: Optional["SpinNetwork"] = None
+        self._pending_ops: list = []
 
     # ------------------------------------------------------------------
     # Genealogy properties
@@ -1639,6 +1832,13 @@ class SpinNetwork:
     def children(self) -> Tuple[Transition, ...]:
         """Outgoing Transitions to child states (immutable view)."""
         return tuple(self._children)
+
+    @property
+    def root(self) -> "SpinNetwork":
+        """The root (oldest ancestor) of the tree this network belongs to."""
+        from src.tree_io import _root_of
+
+        return _root_of(self)
 
     def _add_child_transition(self, t: Transition) -> None:
         """Internal: register a new outgoing Transition."""
@@ -1666,14 +1866,8 @@ class SpinNetwork:
         ------
         RuntimeError
             If the editor is closed without completing a computation (S key).
-
-        Note
-        ----
-            In Jupyter, run  %gui tk  in a cell before calling this.
         """
         import json
-        import tkinter as tk
-        from scripts.transition_to import TransitionTool
 
         # Save the current graph to a temp directory so TransitionTool can load it.
         # TransitionTool always writes its output to <same_dir>/transition_to_graph.*
@@ -1681,9 +1875,7 @@ class SpinNetwork:
         tmp_input = os.path.join(tmp_dir, "input.graphml")
         self._graph.save(tmp_input)
 
-        root = tk.Tk()
-        TransitionTool(root, tmp_input)
-        root.mainloop()
+        _run_gui("transition", tmp_input)  # separate process; see _run_gui
 
         json_path = os.path.join(tmp_dir, "transition_to_graph_transition.json")
         graphml_path = os.path.join(tmp_dir, "transition_to_graph.graphml")
@@ -1848,6 +2040,101 @@ class SpinNetwork:
         return child
 
     # ------------------------------------------------------------------
+    # Scripted transitions on open ends (src/open_end_ops.py)
+    # ------------------------------------------------------------------
+
+    def open_ends(self) -> list:
+        """
+        Return the open ends of this network as a list of OpenEnd
+        (node, label, vertex), sorted by node name.
+
+        Example
+        -------
+            n1.open_ends()
+            # [OpenEnd('L0': x @ 'v0'), OpenEnd('L1': y @ 'v1')]
+        """
+        from src.open_end_ops import open_ends
+
+        return open_ends(self._graph._nx_graph)
+
+    def apply(self, ops: list) -> "SpinNetwork":
+        """
+        Apply a list of Split / Contract operations as ONE transition.
+
+        All operations act on one copy of the graph, one after the other,
+        so later ones can use open ends made by earlier ones.  Returns a
+        single child, linked into the genealogy tree, ready for
+        calculate_probability(self, child).
+
+        Example
+        -------
+            from src.api import Split, Contract
+            # {..., x, y} -> {..., x+m, y-m}
+            n2 = n1.apply([Split("L1", "m"), Contract("L0", "L1_m", "x+m")])
+        """
+        from src.open_end_ops import apply_ops
+
+        # If self is pending (made by split()), commit from its base network
+        # with the pending ops first, so the whole chain is one transition.
+        # `+` builds a NEW list, so the pending network's own list is untouched
+        # (calling pending.contract(...) twice gives two independent children).
+        if self._pending_base is not None:
+            base, all_ops = self._pending_base, self._pending_ops + list(ops)
+        else:
+            base, all_ops = self, list(ops)
+
+        child_nx, meta = apply_ops(base._graph._nx_graph, all_ops)
+        return base.transition_from_metadata(child_nx, meta)
+
+    def split(self, end, m, names=None) -> "SpinNetwork":
+        """
+        {..., y} -> {..., y-m, m}: open end `end` becomes a vertex (y, y-m, m).
+
+        New open ends are named f"{end}_r" (label y-m) and f"{end}_m"
+        (label m) unless `names` = (name_r, name_m) is given.
+
+        split() does NOT create a child in the genealogy tree.  It returns a
+        *pending* network (inspect it with open_ends(), display it, ...).
+        The next contract() or apply() on it creates ONE child of the
+        original network containing every operation.  Call commit() to turn
+        a split alone into a transition.
+        """
+        from src.open_end_ops import Split, apply_ops
+
+        base = self._pending_base if self._pending_base is not None else self
+        ops = self._pending_ops + [Split(end, m, names)]
+        child_nx, _ = apply_ops(base._graph._nx_graph, ops)
+
+        pending = SpinNetwork(Graph(child_nx))
+        pending._pending_base = base
+        pending._pending_ops = ops
+        return pending
+
+    def commit(self) -> "SpinNetwork":
+        """
+        Turn a pending network (from split()) into a real child of its base
+        network, linked into the genealogy tree.  Returns self unchanged if
+        it is not pending.
+        """
+        if self._pending_base is None:
+            return self
+        return self.apply([])  # apply() replays self._pending_ops on the base
+
+    def contract(self, a, b, z=None, name=None) -> "SpinNetwork":
+        """
+        {..., x, y} -> {..., z}: join open ends `a` and `b` into one.
+
+        z defaults to a fresh symbol (z_1, z_2, ...), so the probability
+        Formula keeps it as a free argument.  z can also be a function of
+        the two old labels, e.g. z=lambda x, y: y + 0.5.  The new open end is named
+        f"{a}+{b}" unless `name` is given.
+        Shortcut for self.apply([Contract(a, b, z, name)]).
+        """
+        from src.open_end_ops import Contract
+
+        return self.apply([Contract(a, b, z, name)])
+
+    # ------------------------------------------------------------------
     # Lineage traversal
     # ------------------------------------------------------------------
 
@@ -1893,6 +2180,79 @@ class SpinNetwork:
             depth += 1
             current = current._parent_transition.parent
         return depth
+
+    def find(self, net_id: str) -> "SpinNetwork":
+        """
+        Return the network with this id, searched in the WHOLE genealogy tree
+        this network belongs to (ancestors, siblings and descendants).
+
+        A unique prefix is enough: n0.find("a1b2") finds id "a1b2c3d4".
+        Ids are the 8-character strings shown by repr() and ascii_tree().
+
+        Example
+        -------
+            n0.find("e5f6a7b8").display()   # inspector window
+            n0.find("e5f6")                 # Jupyter: inline picture
+
+        Raises
+        ------
+        KeyError   if no network has an id starting with net_id.
+        ValueError if several networks share that prefix (ambiguous).
+        """
+        from src.tree_io import _bfs_order, _root_of
+
+        # Every network of the tree, root first: O(depth) + O(V).
+        networks = _bfs_order(_root_of(self))
+
+        # Keep the networks whose id starts with net_id (prefix match).
+        matches = [n for n in networks if n._id.startswith(net_id)]
+        if not matches:
+            raise KeyError(f"No network found with id starting with '{net_id}'.")
+        if len(matches) > 1:
+            matching_ids = [n._id for n in matches]
+            raise ValueError(
+                f"Ambiguous id prefix '{net_id}': matches {matching_ids}."
+            )
+        return matches[0]
+
+    def remove(self, net_id: str) -> "SpinNetwork":
+        """
+        Remove a network AND all its descendants from the genealogy tree.
+
+        The network is found with find() (a unique id prefix is enough), then
+        detached from its parent.  It is returned as the root of a separate,
+        standalone tree, so nothing is lost if you change your mind.
+        Call save_tree() afterwards to make the removal permanent on disk.
+
+        Example
+        -------
+            gone = root.remove("7c0e")                # drop one branch
+            # nets (from load_tree) still holds the removed networks, and
+            # save_tree() refuses names outside the tree: keep only the
+            # names whose network still has `root` as its root.
+            nets = {k: n for k, n in nets.items() if n.root is root}
+            root.save_tree("runs/delta_classical.tree", names=nets)
+
+        Raises
+        ------
+        LineageError if net_id is the root (a tree must keep its root).
+        """
+        target = self.find(net_id)
+        transition = target._parent_transition
+        if transition is None:
+            raise LineageError(
+                f"{target!r} is the root of the tree and cannot be removed."
+            )
+
+        # Cut the edge parent --transition--> target in both directions.
+        # Parent side: this is the list every tree walk (BFS) follows.
+        # list.remove() compares with ==; Transition has no __eq__, so it
+        # matches by identity, i.e. this exact object.  O(number of siblings).
+        transition.parent._children.remove(transition)
+        # Child side: target becomes the root of its own, standalone tree.
+        target._parent_transition = None
+
+        return target
 
     # ------------------------------------------------------------------
     # Delegation methods (Phase 1 API – unchanged)
@@ -1952,9 +2312,9 @@ class SpinNetwork:
 
         save_tree(self, path, names=names)
 
-    def evaluate_symbolic(self) -> Formula:
+    def evaluate_symbolic(self, order_trials: Optional[int] = None) -> Formula:
         """Run the symbolic reduction pipeline.  See Graph.evaluate_symbolic()."""
-        return self._graph.evaluate_symbolic()
+        return self._graph.evaluate_symbolic(order_trials=order_trials)
 
     def evaluate_numeric(self, args: Optional[List[UnitArg]] = None) -> float:
         """Evaluate numerically.  See Graph.evaluate_numeric()."""
@@ -2054,8 +2414,9 @@ def new_network() -> SpinNetwork:
       D – delete node X – delete edge Z – undo
     Click "Save & Exit" or press S when finished.
 
-    The GUI blocks until the window is closed.  The graph is captured
-    in memory (no temp files required) and wrapped in a SpinNetwork.
+    The GUI runs in a separate process (see _run_gui) and blocks until the
+    window is closed.  On Save it writes the graph to a temp .graphml file,
+    which is read back and wrapped in a SpinNetwork.
 
     Returns
     -------
@@ -2066,8 +2427,6 @@ def new_network() -> SpinNetwork:
     RuntimeError
         If the window was closed without saving (via the OS close button).
 
-    Note: In Jupyter, run  %gui tk  in a cell before calling this.
-
     Example
     -------
         from src.api import new_network
@@ -2075,37 +2434,26 @@ def new_network() -> SpinNetwork:
         snet = new_network()     # blocks until you close the GUI
         print(snet)
     """
-    import tkinter as tk
-    from scripts.graph import GraphEditor  # type: ignore
+    # The editor runs in a child process (see _run_gui), so it cannot hand
+    # back a Python object: it writes the drawn graph to a temp file on Save.
+    with tempfile.NamedTemporaryFile(suffix=".graphml", delete=False) as f:
+        temp_path = f.name
+    os.unlink(temp_path)  # the file must exist only if the user saved
+    try:
+        _run_gui("new", temp_path)
+        drawn = _load_graphml(temp_path) if os.path.exists(temp_path) else None
+    finally:
+        if os.path.exists(temp_path):
+            os.unlink(temp_path)
 
-    # captured is a one-element list used as a mutable cell that can be
-    # written to from inside the nested class below.
-    # (In Python, a plain variable in an outer function cannot be reassigned
-    # from an inner function/class without the 'nonlocal' keyword.  Using a
-    # list avoids that restriction and works in all Python versions.)
-    captured: List[Optional[nx.MultiGraph]] = [None]
-
-    class _CapturingEditor(GraphEditor):
-        """GraphEditor subclass that saves the graph object before closing."""
-
-        def save_graph(self) -> None:
-            # Capture the graph BEFORE calling super() which destroys the window.
-            # self.graph is the nx.MultiGraph held by the editor.
-            captured[0] = self.graph.copy()
-            super().save_graph()  # writes drawn_graph.graphml and closes the window
-
-    root = tk.Tk()
-    _CapturingEditor(root)
-    root.mainloop()  # blocks until the Tkinter window is destroyed
-
-    if captured[0] is None:
+    if drawn is None:
         raise RuntimeError(
             "No graph was saved.  Please click 'Save & Exit' (or press S) "
             "to return the graph.  Closing the window with the X button "
             "does not save."
         )
 
-    return SpinNetwork(Graph(captured[0]))
+    return SpinNetwork(Graph(drawn))
 
 
 def load_network(path: str) -> SpinNetwork:
@@ -2140,6 +2488,7 @@ def load_network(path: str) -> SpinNetwork:
 from src.probability import calculate_probability  # noqa: E402
 from src.visualizer import TreeVisualizer  # noqa: E402
 from src.tree_io import load_tree  # noqa: E402
+from src.open_end_ops import Contract, OpenEnd, Split  # noqa: E402
 
 # LineageError and Transition are already imported at the top of this file
 # (from src.evolution) and are therefore part of the public API automatically.
@@ -2158,4 +2507,8 @@ __all__ = [
     "calculate_probability",
     "TreeVisualizer",
     "load_tree",
+    # Scripted open-end transitions
+    "OpenEnd",
+    "Split",
+    "Contract",
 ]

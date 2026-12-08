@@ -640,7 +640,20 @@ def _assert_fully_reduced(term, why):
     )
 
 
-def reduce_all_cycles(glued_graph):
+def reduce_all_cycles(glued_graph, rng=None):
+    """
+    Reduce a closed glued graph to [term] (see the comment block above).
+
+    Parameters
+    ----------
+    glued_graph : nx.MultiGraph
+        The closed graph from gluer.glue_open_edges(); not modified.
+    rng : random.Random, optional
+        None (default): the fixed order -- F-move the first smallest face
+        longer than 3, at its first vertex. Given: draw the face among all
+        smallest ones and the position on it. Every choice gives the same
+        value, only the formula changes (reduction_order.py searches them).
+    """
     # A non-planar graph has no faces for the moves below to act on (the old
     # fallback reduced arbitrary cycles instead, which gives wrong values).
     # It is reduced using the vertex orientations instead; see
@@ -649,7 +662,7 @@ def reduce_all_cycles(glued_graph):
     if glued_graph.number_of_edges() > 0 and not nx.check_planarity(glued_graph)[0]:
         from .ribbon_reducer import reduce_ribbon  # lazy: it imports this module
 
-        return reduce_ribbon(glued_graph)
+        return reduce_ribbon(glued_graph, rng=rng)
 
     term = {"graph": glued_graph, "coeffs": []}
 
@@ -692,7 +705,11 @@ def reduce_all_cycles(glued_graph):
                 return [term]
             continue
 
-        new_term = f_move_recouple_term(term, C, i=0)
+        i = 0
+        if rng is not None:
+            C = rng.choice([c for c in cycles if len(c) == len(C)])
+            i = rng.randrange(len(C))
+        new_term = f_move_recouple_term(term, C, i=i)
 
         if new_term is None:
             # A face > 3 exists but no F-move can be applied: stuck.

@@ -218,7 +218,10 @@ def latex_formatting(terms):
                 # (orientation.vertex_phase). a, b, c may be numbers, names
                 # such as "F_1", or composite labels such as "-n + x".
                 a, b, cval = (fixed.get(k) for k in ("a", "b", "c"))
-                # TODO(human): append this factor's LaTeX string to `factors`.
+                # Written λ(a,b,c) like Θ(a,b,c): the expanded exponent would
+                # be unreadable with composite labels. The arguments are
+                # comma-separated, so "-n + x" needs no extra parentheses.
+                factors.append(rf"\lambda\left({a},{b},{cval}\right)")
 
             elif typ == "Kronecker":
                 c1 = fixed.get("c", fixed.get("C"))

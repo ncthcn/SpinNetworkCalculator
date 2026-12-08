@@ -28,6 +28,7 @@ Usage:
 import tkinter as tk
 import tkinter.filedialog
 import networkx as nx
+import json
 import math
 import sys
 import os
@@ -44,11 +45,22 @@ sys.path.insert(0, os.path.join(os.path.dirname(__file__), ".."))
 # identify the external legs of the network.
 # No editing; use Graph.modify() for modifications.
 #
+# Dragging a node moves it.  On close, moved positions are written to
+# "<input_file>.pos.json" ({node_id: [x, y]}); Graph.display() reads that
+# file back.  The .graphml itself is never overwritten (structure and labels
+# stay untouched).
+#
 # Keyboard shortcuts: L load | R reset view | Q quit
 class GraphInspector:
     def __init__(self, master, input_file=None):
         self.master = master
         self.master.title("Spin Network Graph Inspector")
+
+        # Positions are only written back for the file we were launched on
+        # (not for a graph opened later with "Load Graph").
+        self.input_file = input_file
+        self.loaded_file = None
+        self.moved = False  # True once any node has been dragged
 
         # Create main frame
         main_frame = tk.Frame(master)
@@ -86,6 +98,9 @@ class GraphInspector:
         self.panning = False
         self.pan_start = None
 
+        # Node being dragged (left-click on a node), None while panning
+        self.dragging_node = None
+
         # Bind events
         self.canvas.bind("<Motion>", self.on_canvas_hover)
 
@@ -98,12 +113,16 @@ class GraphInspector:
         self.canvas.bind("<Button-2>", self.on_pan_start)
         self.canvas.bind("<B2-Motion>", self.on_pan_motion)
         self.canvas.bind("<ButtonRelease-2>", self.on_pan_end)
-        self.canvas.bind("<Button-1>", self.on_pan_start)
-        self.canvas.bind("<B1-Motion>", self.on_pan_motion)
-        self.canvas.bind("<ButtonRelease-1>", self.on_pan_end)
+        # Left button: drag a node, or pan when pressed on empty space
+        self.canvas.bind("<Button-1>", self.on_left_press)
+        self.canvas.bind("<B1-Motion>", self.on_left_motion)
+        self.canvas.bind("<ButtonRelease-1>", self.on_left_release)
 
         # Keyboard shortcuts
         self.master.bind("<Key>", self.on_key_press)
+
+        # Window close button (red dot / X) also goes through on_close
+        self.master.protocol("WM_DELETE_WINDOW", self.on_close)
 
         # Load input file if provided
         if input_file and os.path.exists(input_file):
@@ -146,7 +165,7 @@ class GraphInspector:
             text="Quit (Q)",
             width=12,
             height=1,
-            command=self.master.destroy,
+            command=self.on_close,
             fg="black",
             font=("Arial", 10, "bold"),
             cursor="hand2",
@@ -323,6 +342,8 @@ class GraphInspector:
 
                 self.graph.add_edge(u_id, v_id, label=label, key=key)
 
+            self.loaded_file = filepath
+            self.moved = False
             self.master.title(f"Graph Inspector - {os.path.basename(filepath)}")
             self.update_display()
             self.redraw_all()
@@ -417,11 +438,51 @@ class GraphInspector:
         """Handle keyboard shortcuts."""
         key = event.char.lower()
         if key == "q":
-            self.master.destroy()
+            self.on_close()
         elif key == "l":
             self.load_graph_dialog()
         elif key == "r":
             self.reset_view()
+
+    # ========== Move-node Methods ==========
+
+    def on_left_press(self, event):
+        """Grab the node under the cursor; on empty space, pan."""
+        node = self.find_node_at(event.x, event.y)
+        if node is not None:
+            self.dragging_node = node
+        else:
+            self.on_pan_start(event)
+
+    def on_left_motion(self, event):
+        """Drag the grabbed node, or continue panning."""
+        if self.dragging_node is not None:
+            # Store world coordinates so zoom/pan keep working afterwards
+            self.nodes[self.dragging_node] = self.screen_to_world(event.x, event.y)
+            self.moved = True
+            self.redraw_all()
+        else:
+            self.on_pan_motion(event)
+
+    def on_left_release(self, event):
+        """Drop the node or stop panning."""
+        self.dragging_node = None
+        self.on_pan_end(event)
+
+    def positions_file(self):
+        """Sidecar path the positions are written to (None if no input file)."""
+        return self.input_file + ".pos.json" if self.input_file else None
+
+    def on_close(self):
+        """Write moved positions (if any) next to the input file, then close."""
+        out = self.positions_file()
+        if self.moved and out and self.loaded_file == self.input_file:
+            # JSON keys must be strings; the caller maps them back to node ids
+            data = {str(n): [float(x), float(y)] for n, (x, y) in self.nodes.items()}
+            with open(out, "w") as f:
+                json.dump(data, f)
+            print(f"Saved {len(data)} node positions")
+        self.master.destroy()
 
     # ========== Zoom and Pan Methods ==========
 
@@ -500,7 +561,8 @@ class GraphInspector:
             + "R - Reset view\n"
             + "Q - Quit\n\n"
             + "Zoom: Mouse wheel\n"
-            + "Pan: Click + drag",
+            + "Move node: drag it\n"
+            + "Pan: drag empty space",
         )
         self.instructions.config(state=tk.DISABLED)
 

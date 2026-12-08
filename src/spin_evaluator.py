@@ -101,6 +101,9 @@ from functools import lru_cache
 # graph_reducer.build_chirality_coeff).
 from .orientation import vertex_phase
 
+# Whole families of 6j symbols by three-term recursion (contraction path).
+from .wigner_recursion import sixj_sequences
+
 
 # Cached factorial for performance optimization
 @lru_cache(maxsize=512)
@@ -175,6 +178,29 @@ def _theta_symbol_cached(j1, j2, j3, power):
         magnitude = math.pow(theta_magnitude, power)
 
     return (sign_exponent, magnitude)
+
+
+def theta_log_magnitude(j1, j2, j3, power=1.0):
+    """
+    log(|Θ(j1, j2, j3)|^power), natural log; -inf when Θ = 0.
+
+    Θ = (j1+j2+j3+1)! / ((j1+j2-j3)! (j1-j2+j3)! (-j1+j2+j3)!), so its log
+    is a sum of log-factorials: math.lgamma(n + 1) = log(n!), the same
+    function as C++'s std::lgamma. Nothing is exponentiated, so this never
+    overflows, while |Θ| itself passes float64's 1.8e308 for spins of a
+    few hundred. Same admissibility rules as _theta_symbol_cached.
+    """
+    if not (abs(j1 - j2) <= j3 <= j1 + j2):
+        return -math.inf
+    total = j1 + j2 + j3
+    if abs(total - round(total)) > 1e-9:
+        return -math.inf
+    return power * (
+        math.lgamma(total + 2)
+        - math.lgamma(j1 + j2 - j3 + 1)
+        - math.lgamma(j1 - j2 + j3 + 1)
+        - math.lgamma(-j1 + j2 + j3 + 1)
+    )
 
 
 @lru_cache(maxsize=2**18)
@@ -1625,6 +1651,46 @@ def _compile_coeff(coeff):
         return lambda bound, ev: _coeff_numeric_value(coeff, bound, ev)
 
 
+def _compile_coeff_log(coeff):
+    """
+    Like _compile_coeff, but the compiled function returns (sign, log|value|)
+    instead of the value: sign in {-1.0, 0.0, 1.0}, natural log, -inf for 0.
+
+    Only a theta can overflow by itself (a delta is ±(2j+1), |6j| <= 1, a
+    sign or chirality is ±1), so only a theta has a real log formula
+    (theta_log_magnitude). Every other factor is computed as a float and
+    its log taken. A theta is still computed as a float first while that
+    fits, so a log-space result differs from the float one only by the
+    rounding of log/exp (~1e-13 relative), never by a different formula.
+    """
+    value_fn = _compile_coeff(coeff)
+    theta_args = None
+    if isinstance(coeff, dict) and coeff.get("type") == "theta":
+        a, b, c = coeff.get("args", ())
+        theta_args = (_compile_arg(a), _compile_arg(b), _compile_arg(c))
+        power = coeff.get("power", 1)
+
+    def log_value(bound, ev):
+        try:
+            value = value_fn(bound, ev)
+        except OverflowError:  # math.exp / math.pow raise, they never give inf
+            value = math.inf
+        if theta_args is not None and (value == 0.0 or not math.isfinite(value)):
+            # A theta outside float64: too large (inf / OverflowError) or,
+            # with a negative power, so small that math.exp returned 0.0
+            # WITHOUT raising (underflow). Its log from log-factorials;
+            # only an inadmissible theta (log = -inf) is a true zero. The
+            # magnitude is positive (theta() carries no sign).
+            ra, rb, rc = theta_args
+            log_abs = theta_log_magnitude(ra(bound), rb(bound), rc(bound), power)
+            return (0.0, -math.inf) if log_abs == -math.inf else (1.0, log_abs)
+        if value == 0.0:
+            return 0.0, -math.inf
+        return math.copysign(1.0, value), math.log(abs(value))
+
+    return log_value
+
+
 class _TermPlan:
     """
     The evaluation recipe of ONE canonical term, built once and reused for
@@ -1634,7 +1700,9 @@ class _TermPlan:
     same loop, same floating-point operation order.
     """
 
-    __slots__ = ("names", "ranges", "const_fns", "ready_at", "invariant_suffix")
+    __slots__ = (
+        "names", "ranges", "const_fns", "const_coeffs", "ready_at", "invariant_suffix",
+    )
 
     def __init__(self, coeffs):
         sum_vars = []
@@ -1651,6 +1719,9 @@ class _TermPlan:
         self.ranges = [_compile_range(info) for _, info in sum_vars]
 
         self.const_fns = []
+        # The coefficient dicts behind const_fns, same order: the log-space
+        # prefactor (_ContractionPlan.evaluate_log) recompiles them.
+        self.const_coeffs = []
         dependent = []  # (coeff, set of sum-var names it references)
         for c in other_coeffs:
             refs = _sum_var_names_referenced(c, self.names)
@@ -1658,6 +1729,7 @@ class _TermPlan:
                 dependent.append((c, refs))
             else:
                 self.const_fns.append(_compile_coeff(c))
+                self.const_coeffs.append(c)
 
         n = len(sum_vars)
         self.ready_at = [[] for _ in range(n)]
@@ -1779,10 +1851,48 @@ def _plan_for(term):
 # fall back to the nested loop. 5e7 float64 entries = 400 MB.
 _CONTRACTION_MAX_ENTRIES = 50_000_000
 
+# Above the cap the contraction is SLICED (see choose_slices): one smaller
+# contraction per value of the sliced variables. More slices than this and
+# we give up and fall back to the nested loop (the per-slice Python
+# overhead would dominate).
+_CONTRACTION_MAX_SLICES = 100_000
+
 # How often each path ran; read by tests and scripts/benchmark_contraction.py
 # to check that the fast path was really taken (a silent fallback would
 # still give correct numbers, only slowly).
-CONTRACTION_STATS = {"contracted": 0, "fallback": 0}
+CONTRACTION_STATS = {
+    "contracted": 0,
+    "fallback": 0,
+    "sliced": 0,  # contracted terms that needed slicing (counted in contracted too)
+    "recursion_tables": 0,  # 6j tables filled by recursion
+    "recursion_rejected": 0,  # ... rejected by the spot check (exact path)
+}
+
+# 6j tables by recursion (src/wigner_recursion.py) only from this many
+# entries and this many values along the recursion axis: below that, the
+# exact wigxjpf path is as fast and needs no checking.
+_RECURSION_MIN_ENTRIES = 10_000
+_RECURSION_MIN_LENGTH = 8
+# Entries of each recursive table compared with wigxjpf.
+_RECURSION_CHECKS = 64
+
+
+def _sixj_permutation(p):
+    """
+    Index permutation bringing argument p of {a0 a1 a2; a3 a4 a5} to the
+    first position without changing the 6j value. Two symmetries are used:
+    permuting the columns, and swapping the upper and lower entries in TWO
+    columns at once. Example: p = 4 (lower row, column 1) -> swap rows in
+    columns 1 and 2, then put column 1 first: (4, 5, 0, 1, 2, 3).
+    """
+    col, lower = p % 3, p >= 3
+    upper, below = [0, 1, 2], [3, 4, 5]
+    if lower:
+        other = (col + 1) % 3
+        for c in (col, other):
+            upper[c], below[c] = below[c], upper[c]
+    order = [col] + [c for c in range(3) if c != col]
+    return [upper[c] for c in order] + [below[c] for c in order]
 
 
 class _ContractionFallback(Exception):
@@ -1848,6 +1958,129 @@ def elimination_order(scopes, sizes):
     return order, peak
 
 
+def maximal_scopes(scopes):
+    """
+    The scopes not contained in another one, each once, as frozensets.
+
+    Dropping a scope s contained in another scope t changes no elimination
+    step: whenever a summed variable is in s it is also in t, so the union
+    of the merged tables is the same, and after the merge t's table still
+    contains what is left of s. elimination_order() and elimination_work()
+    therefore give the same result on fewer sets (a 6j expansion alone
+    brings four theta scopes inside the W6j scope).
+    """
+    # Largest first, so a kept set is never a subset of a later one; ties
+    # sorted by content so the output order is fixed.
+    unique = sorted(set(map(frozenset, scopes)), key=lambda s: (-len(s), sorted(s)))
+    kept = []
+    for s in unique:
+        if not any(s <= k for k in kept):  # <= on sets: "is a subset of"
+            kept.append(s)
+    return kept
+
+
+def elimination_work(scopes, sizes):
+    """
+    Number of table entries built when every variable of `sizes` is summed
+    out in the order elimination_order() picks.
+
+    Summing out v merges all tables containing v into ONE table over the
+    union of their scopes; that table has prod(sizes) entries over
+    union | {v}. The total over all steps models the time of the
+    contraction (the peak returned by elimination_order models its memory).
+    Used to compare equivalent formulas (reduction_order.py,
+    cheapest_terms()); O(V^2 * F) like elimination_order.
+
+    Parameters
+    ----------
+    scopes : list of sets
+        The variables each factor references.
+    sizes : dict
+        Number of values of every variable to eliminate.
+
+    Returns
+    -------
+    int
+        0 when `sizes` is empty.
+    """
+    scopes = maximal_scopes(scopes)
+    order, _peak = elimination_order(scopes, sizes)
+    work = 0
+    for var in order:
+        touching = [s for s in scopes if var in s]
+        union = frozenset().union(*touching) | {var}
+        work += math.prod(sizes.get(v, 1) for v in union)
+        # The merged table no longer has var: it was summed out.
+        scopes = [s for s in scopes if var not in s] + [union - {var}]
+    return work
+
+
+def choose_slices(scopes, sizes, cap):
+    """
+    Variables to SLICE so that the contraction's peak table fits in `cap`.
+
+    Slicing a variable v means: instead of summing over v inside the
+    contraction, loop over its values outside it and contract once per
+    value (with v's domain reduced to that single value), then add the
+    results. Inside each slice v has size 1, so every table containing v
+    shrinks by the factor sizes[v]; the total work stays about the same,
+    only the memory drops. (This is the standard memory/time trade-off of
+    tensor-network contraction.)
+
+    Parameters
+    ----------
+    scopes : list of sets
+        The variables each factor references (as for elimination_order).
+    sizes : dict
+        Number of values of every variable.
+    cap : int
+        Largest table (entries) the contraction may create.
+
+    Returns
+    -------
+    list of str
+        The variables to slice, in the order they were picked; [] when
+        elimination_order(scopes, sizes) already fits in `cap`. Slicing
+        every variable gives peak 1, so any cap >= 1 can be met.
+
+    Greedy, one variable per step while the peak is above `cap`:
+      * if slicing some variable alone brings the peak under `cap`, take
+        the one with the FEWEST values (fewest slices);
+      * otherwise take the one whose slicing gives the smallest peak.
+    Fewest slices rather than smallest peak: on ‖n0‖ of the 4-end network
+    at X = 18, slicing F_3 (27 values) instead of F_13 (51) is 1.5x faster,
+    same value. (Slicing is not even a cost there: unsliced, the 1.2e7-entry
+    6j table takes 2x longer than 27 slices of it -- smaller tables stay in
+    the CPU cache.)
+    Each candidate costs one elimination_order call, O(V^2 * F); V
+    candidates per step, at most V steps: O(V^4 * F) in the worst case,
+    a few ms for the 15 F-variables of the 4-end norms.
+    """
+    sizes = dict(sizes)  # local copy: sliced variables get size 1
+    sliced = []
+    peak = elimination_order(scopes, sizes)[1]
+    while peak > cap:
+        # Only variables with > 1 value: slicing a size-1 variable changes
+        # nothing (and a sliced variable already has size 1).
+        # {**sizes, v: 1} is a new dict with one entry overridden.
+        peaks = {
+            v: elimination_order(scopes, {**sizes, v: 1})[1]
+            for v in sizes
+            if sizes[v] > 1
+        }
+        if not peaks:
+            break  # every variable has size 1: peak 1, so cap < 1
+        fits = [v for v, p in peaks.items() if p <= cap]
+        if fits:
+            best = min(fits, key=sizes.get)  # ties: first in `sizes`
+        else:
+            best = min(peaks, key=peaks.get)
+        sliced.append(best)
+        sizes[best] = 1
+        peak = peaks[best]
+    return sliced
+
+
 def _compile_arg_array(val):
     """
     Like _compile_arg, but the result may be a numpy array: F-variables are
@@ -1902,9 +2135,91 @@ class _W6jFunction:
 
     def __init__(self, power):
         self.power = power
+        # [(argument position, table axis)] usable for recursion; set by
+        # _ContractionPlan._prepare (empty: always the exact path).
+        self.candidates = []
 
     def __call__(self, ev, *js):
         return ev.wigner_6j(*js, self.power)
+
+    def recursive_table(self, ev, two_j):
+        """
+        6j^power of a whole table by recursion along one F axis
+        (src/wigner_recursion.py), or None to use the exact path instead.
+
+        `two_j` has shape table_shape + (6,): the six 2j arguments of every
+        entry. Along the chosen axis only argument p changes (it IS that F);
+        every other position of the table is one sequence. 64 random entries
+        are compared with wigxjpf; any disagreement above 1e-10 (relative
+        to the sequence's largest value) rejects the whole table.
+        """
+        shape = two_j.shape[:-1]
+        p, axis = max(self.candidates, key=lambda c: shape[c[1]])
+        R = shape[axis]
+        if R < _RECURSION_MIN_LENGTH:
+            return None
+        # Put argument p in position j1 (a 6j symmetry: same value), then the
+        # recursion axis last but one: shape (S, R, 6), S = sequences.
+        seq = np.moveaxis(two_j[..., _sixj_permutation(p)], axis, -2)
+        seq_shape = seq.shape[:-2]
+        seq = seq.reshape(-1, R, 6)
+        if not (seq[:, :, 1:] == seq[:, :1, 1:]).all():
+            return None  # another argument also changes along this axis
+        if seq.max(initial=0) > ev.max_two_j:
+            return None  # the exact path raises the explanatory error
+        tj1 = seq[0, :, 0]  # the F values, same for every sequence
+        tj2, tj3, tl1, tl2, tl3 = seq[:, 0, 1:].T
+
+        # The allowed j1 of each sequence: triangles (j1, j2, j3) and
+        # (j1, l2, l3); the triangles without j1 must hold as well.
+        lo = np.maximum(np.abs(tj2 - tj3), np.abs(tl2 - tl3))
+        hi = np.minimum(tj2 + tj3, tl2 + tl3)
+        ok = (
+            (lo <= hi)
+            & ((tj2 + tj3 + tl2 + tl3) % 2 == 0)
+            & _triangle_ok(tl1, tj2, tl3)
+            & _triangle_ok(tl1, tl2, tj3)
+        )
+        length = np.where(ok, (hi - lo) // 2 + 1, 0)
+
+        def exact(rows):
+            return np.array(
+                [_wig6jj_cached(*r) for r in rows.tolist()], dtype=float
+            )
+
+        with np.errstate(all="ignore"):
+            values = sixj_sequences(lo, length, tj2, tj3, tl1, tl2, tl3, exact)
+        if not np.isfinite(values).all():
+            CONTRACTION_STATS["recursion_rejected"] += 1
+            return None
+
+        # Scatter onto the table's F values: k = (2 F - 2 j1min) / 2.
+        offset = tj1[None, :] - lo[:, None]
+        k = offset // 2
+        hit = (offset >= 0) & (offset % 2 == 0) & (k < length[:, None])
+        rows = np.arange(len(lo))[:, None]
+        if values.shape[1]:
+            # Clip so every index is legal; `hit` masks the clipped ones.
+            safe_k = np.clip(k, 0, values.shape[1] - 1)
+            table = np.where(hit, values[rows, safe_k], 0.0)
+        else:
+            table = np.zeros((len(lo), R))
+
+        # Spot check against wigxjpf (fixed seed: reproducible).
+        rng = np.random.default_rng(0)
+        s = rng.integers(0, len(lo), _RECURSION_CHECKS)
+        r = rng.integers(0, R, _RECURSION_CHECKS)
+        truth = exact(seq[s, r])
+        top = np.abs(values).max(axis=1, initial=0.0)[s]
+        if (np.abs(table[s, r] - truth) > 1e-10 * (top + np.abs(truth))).any():
+            CONTRACTION_STATS["recursion_rejected"] += 1
+            return None
+
+        CONTRACTION_STATS["recursion_tables"] += 1
+        table = np.moveaxis(table.reshape(seq_shape + (R,)), -1, axis)
+        if self.power != 1:
+            table = np.power(table, self.power)
+        return table
 
     def table(self, ev, two_j):
         """6j^power of every row of the (n, 6) integer 2j array `two_j`."""
@@ -2082,6 +2397,18 @@ class _ContractionPlan:
                 # treat this coefficient differently; do not guess.
                 raise _ContractionFallback
             scope = sorted(refs, key=index.get)
+            if isinstance(fn, _W6jFunction):
+                # Arguments that are a bare F appearing ONCE in the symbol:
+                # the 6j can be computed along that F's axis by recursion.
+                bare = [
+                    _sanitize_primes(a) if isinstance(a, str) else None
+                    for a in args
+                ]
+                fn.candidates = [
+                    (p, scope.index(name))
+                    for p, name in enumerate(bare)
+                    if name in index and bare.count(name) == 1
+                ]
             self.factors.append((scope, resolvers, fn))
 
     # -- per spin point ---------------------------------------------------
@@ -2090,22 +2417,118 @@ class _ContractionPlan:
         """Signed value of the term, like _TermPlan.evaluate(bound, ev)."""
         loop = self.loop
         const_factor = 1.0
-        for fn in loop.const_fns:
-            const_factor *= fn(bound, ev)
+        try:
+            for fn in loop.const_fns:
+                const_factor *= fn(bound, ev)
+        except OverflowError:
+            const_factor = math.inf
+        if const_factor == 0.0 or not math.isfinite(const_factor):
+            # Either a true zero (violated triangle inequality) or the
+            # prefactor left float64: past 1.8e308 (big thetas), or below
+            # 1e-308 (a big theta to a negative power underflows to 0.0
+            # silently), although the term itself may fit: the sum is
+            # usually tiny. Redo the product in log space, which tells the
+            # two apart, and exponentiate once at the end.
+            sign, log_abs = self.evaluate_log(bound, ev)
+            try:
+                return sign * math.exp(log_abs)
+            except OverflowError:  # the term itself is beyond float64
+                return sign * math.inf
         if not loop.names:
             return const_factor
-        if const_factor == 0.0:
-            return 0.0
+        return const_factor * self._sum_value(bound, ev)
+
+    def evaluate_log(self, bound, ev):
+        """
+        The term as (sign, log|value|), natural log: the prefactor is a SUM
+        of logs (a product of floats would overflow, see evaluate()), and
+        the sum over the F's, which stays small, is computed as usual.
+        (0.0, -inf) for a zero term; (nan, nan) if the sum is NaN.
+        """
+        loop = self.loop
+        if not hasattr(self, "_const_log_fns"):
+            self._const_log_fns = [_compile_coeff_log(c) for c in loop.const_coeffs]
+        sign, log_abs = 1.0, 0.0
+        for fn in self._const_log_fns:
+            s, lg = fn(bound, ev)
+            if s == 0.0:
+                return 0.0, -math.inf
+            sign *= s
+            log_abs += lg
+        if loop.names:
+            total = self._sum_value(bound, ev)
+            if math.isnan(total):
+                return math.nan, math.nan
+            if total == 0.0:
+                return 0.0, -math.inf
+            sign *= math.copysign(1.0, total)
+            log_abs += math.log(abs(total))
+        return sign, log_abs
+
+    def _sum_value(self, bound, ev):
+        """The sum over the F's alone (no prefactor): contraction, or the
+        nested loop when the contraction cannot be used."""
+        loop = self.loop
         if self.ok:
             try:
                 total = self._contract(bound, ev)
                 if math.isfinite(total):
                     CONTRACTION_STATS["contracted"] += 1
-                    return const_factor * total
+                    return total
             except Exception:
                 pass  # any problem: the nested loop decides
         CONTRACTION_STATS["fallback"] += 1
-        return const_factor * loop._sum(0, dict(bound), ev)
+        return loop._sum(0, dict(bound), ev)
+
+    def work(self, bound):
+        """
+        Table entries the contraction would build at these spins
+        (elimination_work), from the domain sizes alone: no coefficient
+        table is filled, no 6j symbol computed.
+
+        Returns 0 for a term without summation or whose sum is empty, and
+        math.inf when the contraction cannot be used at these spins (the
+        nested-loop fallback is far slower than any contraction).
+        """
+        if not self.loop.names:
+            return 0
+        if not self.ok:
+            return math.inf
+        try:
+            result = self._domains(bound, with_indicators=False)
+        except Exception:
+            # Whatever went wrong, evaluate() falls back (or raises) the same
+            # way for this term: never prefer it.
+            return math.inf
+        if result is None:
+            return 0
+        domains, _no_indicators = result
+        sizes = {name: len(domains[name]) for name in self.names}
+        return elimination_work(self._work_scopes(), sizes)
+
+    def _work_scopes(self):
+        """
+        The scopes of every table _contract() multiplies, without the spins:
+        each range indicator (its variable and the earlier ones its bounds
+        use), each coefficient table, and each sign table over several
+        variables (non-integer factors; integer ones give one-variable
+        vectors, as do variables in no factor). Reduced by maximal_scopes()
+        and computed once per plan.
+        """
+        if getattr(self, "_work_scopes_cache", None) is None:
+            scopes = [frozenset([name]) for name in self.names]
+            scopes += [
+                frozenset(scope) | {name}
+                for name, (_kind, _lo, _hi, scope) in zip(self.names, self.ranges)
+            ]
+            scopes += [frozenset(scope) for scope, _, _ in self.factors]
+            scopes += [
+                frozenset(per_var)
+                for _const, per_var in self.signs
+                if not all(float(c).is_integer() for c in per_var.values())
+            ]
+            self._work_scopes_cache = maximal_scopes(scopes)
+        return self._work_scopes_cache
 
     @staticmethod
     def _bind(bound, scope, domains):
@@ -2123,7 +2546,7 @@ class _ContractionPlan:
             local[name] = domains[name].reshape(shape)
         return local, tuple(len(domains[n]) for n in scope)
 
-    def _domains(self, bound):
+    def _domains(self, bound, fixed=None, with_indicators=True):
         """
         Values of every F-variable, plus the 0/1 indicator tables of the
         ranges that depend on earlier variables.
@@ -2132,6 +2555,16 @@ class _ContractionPlan:
         of the earlier variables; the indicator then keeps, per
         configuration, exactly the values the nested loop would visit.
         Returns (domains, indicator factors) or None for an empty sum.
+
+        fixed: optional {F name: value} for slicing. That variable's domain
+        is cut down to the single value (or the slice is empty -> None).
+        Its indicator is still built, so configurations of earlier
+        variables whose range excludes the value still get weight 0, and
+        later variables' domains are computed from the cut domain (they can
+        only shrink).
+
+        with_indicators=False: the indicator list comes back empty (work()
+        needs only the domain sizes; the tables are the costly part).
         """
         domains, indicators = {}, []
         for name, (kind, lo, hi, scope) in zip(self.names, self.ranges):
@@ -2162,8 +2595,14 @@ class _ContractionPlan:
             start = lo_ok.min()
             count = int(math.floor(hi_ok.max() - start + 1e-9)) + 1
             dom = start + np.arange(count, dtype=float)
+            if fixed is not None and name in fixed:
+                # Boolean mask indexing keeps only the matching entry
+                # (0 or 1 of them, since dom has step 1).
+                dom = dom[np.abs(dom - fixed[name]) < 1e-9]
+                if dom.size == 0:
+                    return None  # the value is outside this range
             domains[name] = dom
-            if scope:
+            if scope and with_indicators:
                 # Indicator over (scope..., name): lo <= F <= hi, i.e. the
                 # loop "v = lo; while v <= hi + 1e-9: v += 1".
                 f = dom.reshape((1,) * len(shape) + (-1,))
@@ -2221,7 +2660,18 @@ class _ContractionPlan:
         half_integer = np.abs(2.0 * rows - two_j).max(initial=0.0) <= 1e-9
         if half_integer and isinstance(fn, _W6jFunction) and fn.power > 0:
             # power > 0 only: 0^power is then 0, as the scalar path gives.
-            return fn.table(ev, two_j.astype(np.int64)).reshape(shape)
+            two_j = two_j.astype(np.int64)
+            if fn.candidates and rows.shape[0] >= _RECURSION_MIN_ENTRIES:
+                try:
+                    table = fn.recursive_table(ev, two_j.reshape(shape + (6,)))
+                except Exception:
+                    # Never lose the whole term over this optimisation: the
+                    # exact table below is always available.
+                    CONTRACTION_STATS["recursion_rejected"] += 1
+                    table = None
+                if table is not None:
+                    return table
+            return fn.table(ev, two_j).reshape(shape)
         if half_integer:
             distinct, inverse = _unique_rows(two_j.astype(np.int64))
             distinct = distinct / 2.0
@@ -2230,28 +2680,70 @@ class _ContractionPlan:
         values = np.array([fn(ev, *row) for row in distinct.tolist()], dtype=float)
         return values[inverse.reshape(-1)].reshape(shape)
 
-    def _contract(self, bound, ev):
-        """Sum of the product of all F-dependent factors over all F's."""
-        result = self._domains(bound)
-        if result is None:
-            return 0.0
-        domains, factors = result
-        factors += self._sign_factors(bound, domains)
-        # A variable in no factor at all still multiplies the sum by its
-        # number of values: give every variable at least a vector of ones.
+    def _cheap_factors(self, bound, domains, indicators):
+        """
+        The factors that cost (almost) nothing to build: the range
+        indicators, the +-1 sign vectors, and a vector of ones for every
+        variable in no factor at all (it still multiplies the sum by its
+        number of values).
+        """
+        factors = list(indicators) + self._sign_factors(bound, domains)
         covered = set().union(
             *(s for s, _ in factors), *(s for s, _, _ in self.factors)
         )
         for name in self.names:
             if name not in covered:
                 factors.append(([name], np.ones(len(domains[name]))))
+        return factors
+
+    def _contract(self, bound, ev):
+        """
+        Sum of the product of all F-dependent factors over all F's.
+
+        If the largest table of the elimination would exceed
+        _CONTRACTION_MAX_ENTRIES, the sum is SLICED (choose_slices): an
+        outer loop over the values of a few variables, one smaller
+        contraction per combination, results added. Like splitting
+        sum_{a,b} f(a, b) into sum_a [sum_b f(a, b)].
+        """
+        result = self._domains(bound)
+        if result is None:
+            return 0.0
+        domains, indicators = result
+        factors = self._cheap_factors(bound, domains, indicators)
 
         sizes = {name: len(domains[name]) for name in self.names}
         scopes = [s for s, _ in factors] + [s for s, _, _ in self.factors]
         order, peak = elimination_order(scopes, sizes)
-        if peak > _CONTRACTION_MAX_ENTRIES:
-            raise _ContractionFallback
+        if peak <= _CONTRACTION_MAX_ENTRIES:
+            return self._eliminate(bound, ev, domains, factors, order)
 
+        sliced = choose_slices(scopes, sizes, _CONTRACTION_MAX_ENTRIES)
+        n_slices = math.prod(sizes[v] for v in sliced)
+        # One order for every slice: inside a slice the sliced variables
+        # have size 1 and every other domain can only be smaller than here
+        # (it is the bounding box over fewer configurations), so no slice
+        # can exceed the peak planned with these sizes.
+        order, peak = elimination_order(scopes, {**sizes, **{v: 1 for v in sliced}})
+        if peak > _CONTRACTION_MAX_ENTRIES or n_slices > _CONTRACTION_MAX_SLICES:
+            raise _ContractionFallback  # cap < 1, or too many slices
+        total = 0.0
+        # itertools.product = the nested loops over the sliced variables
+        for values in itertools.product(*(domains[v] for v in sliced)):
+            result = self._domains(bound, fixed=dict(zip(sliced, values)))
+            if result is None:
+                continue  # this combination is outside the ranges: adds 0
+            dom_s, ind_s = result
+            total += self._eliminate(
+                bound, ev, dom_s, self._cheap_factors(bound, dom_s, ind_s), order
+            )
+        CONTRACTION_STATS["sliced"] += 1
+        return total
+
+    def _eliminate(self, bound, ev, domains, factors, order):
+        """Build the coefficient tables on `domains` and sum out every
+        variable in `order` (variable elimination)."""
+        factors = list(factors)  # do not grow the caller's list
         for scope, resolvers, fn in self.factors:
             factors.append(
                 (scope, self._factor_table(scope, resolvers, fn, bound, domains, ev))
@@ -2313,6 +2805,102 @@ def evaluate_terms_numeric(terms, variables, ev):
     for term in terms:
         total += _contraction_plan_for(term).evaluate(dict(base_bound), ev)
     return total
+
+
+def signed_log_sum(pairs):
+    """
+    Sum of numbers given as (sign, log|value|) pairs, returned the same way.
+
+    Parameters
+    ----------
+    pairs : list of (float, float)
+        (sign, natural log of |value|); sign in {-1.0, 0.0, 1.0} or nan.
+        A zero value is (0.0, -inf).
+
+    Returns
+    -------
+    (sign, log|sum|) : (0.0, -inf) for an empty list or a zero sum;
+    (nan, nan) if any pair is NaN.
+
+    Each value may be far too large for a float (log|value| > 709), so the
+    values must never be exponentiated as they are: factor out the largest,
+    sum(v_i) = e^m * sum(s_i e^(l_i - m)) with m = max l_i, where every
+    e^(l_i - m) <= 1 cannot overflow ("log-sum-exp" trick).
+    """
+    pairs = list(pairs)
+    if any(math.isnan(s) or math.isnan(lg) for s, lg in pairs):
+        return math.nan, math.nan
+    # Zeros add nothing; dropping them also avoids -inf - (-inf) = nan below.
+    live = [(s, lg) for s, lg in pairs if s != 0.0]
+    if not live:
+        return 0.0, -math.inf
+    m = max(lg for _s, lg in live)
+    # fsum: exactly rounded sum (no error build-up when terms cancel).
+    total = math.fsum(s * math.exp(lg - m) for s, lg in live)
+    if total == 0.0:  # exact cancellation, e.g. 2 - 2
+        return 0.0, -math.inf
+    return math.copysign(1.0, total), m + math.log(abs(total))
+
+
+def evaluate_terms_log(terms, variables, ev):
+    """
+    evaluate_terms_numeric() in log space: (sign, log|value|), natural log.
+
+    Never overflows: each term's prefactor is a sum of logs
+    (_ContractionPlan.evaluate_log) and the terms are added by
+    signed_log_sum. Used for probabilities, where huge norms cancel in the
+    ratio: P = exp(log num - log den) fits even when the norms don't.
+    """
+    base_bound = {
+        _sanitize_primes(k): float(v) for k, v in (variables or {}).items()
+    }
+    return signed_log_sum(
+        [_contraction_plan_for(t).evaluate_log(dict(base_bound), ev) for t in terms]
+    )
+
+
+# Work (table entries, elimination_work) below which cheapest_terms() takes
+# the first candidate without checking the others: such a contraction takes
+# a few milliseconds, about what checking the other candidates costs.
+_CHOICE_MIN_WORK = 30_000
+
+
+def cheapest_terms(candidates, variables):
+    """
+    The candidate whose contraction builds the fewest table entries at
+    these spins.
+
+    Parameters
+    ----------
+    candidates : list of term lists
+        Equivalent formulas of ONE norm (same value, different reduction
+        orders, see reduction_order.py), the preferred one first: it wins
+        ties.
+    variables : dict or None
+        The spins, as for evaluate_terms_numeric().
+
+    Only domain sizes are computed (_ContractionPlan.work), so choosing
+    costs about a millisecond per candidate, while the choice can save
+    orders of magnitude: which order is cheapest depends on the spins
+    (ranges bounded by a small spin are short), and the reduction had no
+    spins to look at. When the first candidate is cheap anyway
+    (_CHOICE_MIN_WORK), it is used without looking at the others.
+    """
+    base_bound = {
+        _sanitize_primes(k): float(v) for k, v in (variables or {}).items()
+    }
+
+    def work(terms):
+        return sum(_contraction_plan_for(t).work(dict(base_bound)) for t in terms)
+
+    best, best_work = candidates[0], work(candidates[0])
+    if best_work <= _CHOICE_MIN_WORK:
+        return best
+    for terms in candidates[1:]:
+        w = work(terms)
+        if w < best_work:
+            best, best_work = terms, w
+    return best
 
 
 def evaluate_terms_numeric_compiled(terms, variables, ev):
@@ -2391,6 +2979,12 @@ class FormulaEvaluator:
         Returns the SIGNED value (abs() is applied by the caller in api.py).
         """
         return evaluate_terms_numeric(terms, variables, self._ev)
+
+    def evaluate_terms_log(
+        self, terms: list, variables: Optional[Dict[str, float]] = None
+    ) -> Tuple[float, float]:
+        """evaluate_terms() as (sign, log|value|): see evaluate_terms_log()."""
+        return evaluate_terms_log(terms, variables, self._ev)
 
     def evaluate_terms_many(
         self, terms: list, variable_sets: List[Optional[Dict[str, float]]]

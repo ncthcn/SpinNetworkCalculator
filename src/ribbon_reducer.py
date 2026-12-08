@@ -539,12 +539,50 @@ def _shortest_cycle(rg):
     return best
 
 
+def _all_shortest_cycles(rg):
+    """
+    Every shortest cycle (as found from each edge), each listed once.
+
+    The candidates the reduction-order search draws from (see
+    reduction_order.py): any shortest cycle keeps the termination argument of
+    _shortest_cycle, but different ones put different F's into the next 6j.
+
+    Returns
+    -------
+    list of lists of darts
+        Same dart format as _shortest_cycle. Deterministic order (the caller
+        draws from it with a seeded random.Random, so the same graph must
+        always give the same list); [] if the graph has no cycle.
+
+    Cost: one BFS per edge, O(E * (V + E)); called once per F-move only.
+    """
+    found = []
+    for eid, (x, y, _label) in rg.edges.items():
+        if x == y:
+            continue  # a loop is removed by the local moves, never F-moved
+        path = _path_darts(rg, x, y, skip_eid=eid)
+        if path is not None:
+            found.append(path + [(eid, 1)])
+    if not found:
+        return []
+    shortest = min(len(c) for c in found)
+    # The same cycle is found once from each of its edges, each time read
+    # from another starting point. Its SET of edges is the same every time,
+    # so a frozenset of edge ids identifies it (a tuple of darts would not).
+    # A dict keeps the first one found, in edge order: deterministic.
+    unique = {}
+    for cycle in found:
+        if len(cycle) == shortest:
+            unique.setdefault(frozenset(eid for eid, _end in cycle), cycle)
+    return list(unique.values())
+
+
 # -----------------------------------------------------------------------
 # Main loop
 # -----------------------------------------------------------------------
 
 
-def reduce_ribbon(glued_graph, max_iters=10000):
+def reduce_ribbon(glued_graph, max_iters=10000, rng=None):
     """
     Reduce a glued graph that is not planar to a list of coefficients.
 
@@ -560,6 +598,12 @@ def reduce_ribbon(glued_graph, max_iters=10000):
         gluer._attach_rotations).
     max_iters : int
         Safety cap on the number of moves.
+    rng : random.Random, optional
+        None (default): the fixed order -- the first shortest cycle, F-move
+        on its first edge. Given: before each F-move, draw the cycle among
+        all shortest ones and the edge among the cycle's edges. Any choice
+        gives the same value (only the formula changes); see
+        reduction_order.py, which searches these choices.
     """
     rg = RibbonGraph.from_networkx(glued_graph)
     state = {"coeffs": [], "f_ranges": {}}
@@ -584,10 +628,19 @@ def reduce_ribbon(glued_graph, max_iters=10000):
                 f"trivalent network. Vertex degrees present: "
                 f"{sorted({len(r) for r in rg.rot.values()})}."
             )
+        # Only F-moves are drawn at random: they create the F's. A triangle
+        # move creates none, so its order does not change the summation.
+        if rng is not None and len(cycle) > 3:
+            cycle = rng.choice(_all_shortest_cycles(rg))
         darts = _make_face(rg, cycle, state["coeffs"])
         if len(darts) == 3:
             _triangle(rg, darts, state)
         else:
+            if rng is not None:
+                # A face walk read from another starting dart is the same
+                # face: rotating the list moves the F-move to another edge.
+                k = rng.randrange(len(darts))
+                darts = darts[k:] + darts[:k]
             _f_move(rg, darts, state)
 
     raise ReductionError(

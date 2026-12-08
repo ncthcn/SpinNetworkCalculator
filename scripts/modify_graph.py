@@ -949,15 +949,22 @@ class GraphModifier:
         # Create copy and convert attributes
         graph_copy = self.graph.copy()
 
-        for node, attrs in graph_copy.nodes(data=True):
-            for key, value in attrs.items():
-                if isinstance(value, tuple):
-                    graph_copy.nodes[node][key] = str(value)
+        # GraphML only stores bool/int/float/str.  Anything else -- tuples
+        # like "pos", or sympy labels such as a+b (parse_spin_label returns
+        # sympy expressions) -- is written as its string form; load_graph
+        # parses it back with parse_spin_label.
+        _graphml_ok = (bool, int, float, str)
 
-        for u, v, attrs in graph_copy.edges(data=True):
-            for key, value in attrs.items():
-                if isinstance(value, tuple):
-                    graph_copy.edges[u, v][key] = str(value)
+        for node, attrs in graph_copy.nodes(data=True):
+            for key, value in list(attrs.items()):
+                if not isinstance(value, _graphml_ok):
+                    attrs[key] = str(value)
+
+        # MultiGraph: iterate with keys=True so parallel edges are all visited
+        for u, v, k, attrs in graph_copy.edges(keys=True, data=True):
+            for key, value in list(attrs.items()):
+                if not isinstance(value, _graphml_ok):
+                    attrs[key] = str(value)
 
         try:
             nx.write_graphml(graph_copy, filename)

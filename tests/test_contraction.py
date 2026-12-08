@@ -35,6 +35,7 @@ from src.api import Graph, SpinNetwork
 from src.spin_evaluator import (
     FormulaEvaluator,
     _unique_rows,
+    choose_slices,
     elimination_order,
     evaluate_terms_numeric,
     evaluate_terms_numeric_compiled,
@@ -56,7 +57,7 @@ def ev():
 @pytest.fixture
 def stats():
     """CONTRACTION_STATS, reset to zero for this test."""
-    se.CONTRACTION_STATS.update(contracted=0, fallback=0)
+    se.CONTRACTION_STATS.update(contracted=0, fallback=0, sliced=0)
     return se.CONTRACTION_STATS
 
 
@@ -105,6 +106,44 @@ def test_unique_rows_matches_numpy():
     distinct, inverse = _unique_rows(rows)
     assert (distinct[inverse] == rows).all()
     assert len(distinct) == len(np.unique(rows, axis=0))
+
+
+# ---------------------------------------------------------------------------
+# choose_slices (pure function)
+# ---------------------------------------------------------------------------
+
+
+def peak_after_slicing(scopes, sizes, sliced):
+    """Peak of the elimination once every sliced variable has size 1."""
+    return elimination_order(scopes, {**sizes, **{v: 1 for v in sliced}})[1]
+
+
+def test_no_slices_when_the_peak_already_fits():
+    assert choose_slices([{"a", "b"}], {"a": 10, "b": 10}, cap=100) == []
+
+
+def test_slices_the_variable_that_shrinks_the_peak_most():
+    # One table {a, b}: slicing a (100 values) leaves 2, slicing b leaves 100.
+    assert choose_slices([{"a", "b"}], {"a": 100, "b": 2}, cap=50) == ["a"]
+
+
+def test_slices_as_few_values_as_possible_when_one_variable_suffices():
+    # Each of a, b, c alone brings 6000 under 700; a has the fewest values.
+    sizes = {"a": 10, "b": 20, "c": 30}
+    assert choose_slices([{"a", "b", "c"}], sizes, cap=700) == ["a"]
+
+
+@pytest.mark.parametrize("cap", [1, 5, 50, 500, 5000])
+def test_slicing_always_meets_the_cap(cap):
+    # A 4-clique plus a tail: like the 5-variable 6j of the 4-end norms.
+    scopes = [{"a", "b", "c", "d"}, {"a", "e"}, {"e", "f"}, {"b", "c"}]
+    sizes = {"a": 9, "b": 7, "c": 11, "d": 5, "e": 13, "f": 3}
+    sliced = choose_slices(scopes, sizes, cap)
+    assert peak_after_slicing(scopes, sizes, sliced) <= cap
+    assert len(sliced) == len(set(sliced))          # never the same one twice
+    # Greedy is minimal at the last step: dropping its last pick breaks the cap
+    if sliced:
+        assert peak_after_slicing(scopes, sizes, sliced[:-1]) > cap
 
 
 # ---------------------------------------------------------------------------
@@ -165,6 +204,21 @@ def test_fallback_above_the_size_cap_is_bit_identical(ev, stats, monkeypatch):
     assert stats["fallback"] > 0 and stats["contracted"] == 0
 
 
+@pytest.mark.parametrize("cap", [1, 3, 8])
+def test_sliced_contraction_matches_reference(ev, stats, monkeypatch, cap):
+    """A tiny cap forces slicing (cap = 1 slices every variable): the
+    result must not change, and the nested loop must never be needed."""
+    monkeypatch.setattr(se, "_CONTRACTION_MAX_ENTRIES", cap)
+    for part in ring_probability_parts(6, 1.0, 1.0, 0, 3, 2.0).values():
+        if part._terms is None:
+            continue
+        assert_close(
+            evaluate_terms_numeric(part._terms, None, ev),
+            evaluate_terms_numeric_reference(part._terms, None, ev),
+        )
+    assert stats["sliced"] > 0 and stats["fallback"] == 0
+
+
 def test_evaluation_error_is_still_raised(ev):
     """An unbound free label: the fallback re-raises the usual error."""
     terms = SpinNetwork(Graph(ring_parent(4, "a", "b"))).evaluate_symbolic()._terms
@@ -173,32 +227,39 @@ def test_evaluation_error_is_still_raised(ev):
 
 
 # ---------------------------------------------------------------------------
-# The real delta-classicality norms (only where the local tree exists)
+# The 4-end network (6 pairs): its norms have 15 F-variables and one 6j
+# spanning 5 of them, so from X ~ 18 the contraction must be sliced.
 # ---------------------------------------------------------------------------
 
-TREE = os.path.join(os.path.dirname(__file__), "..", "runs", "delta_classical.tree")
+TREE4 = os.path.join(os.path.dirname(__file__), "..", "runs",
+                     "4x2-ends-delta_classical.tree")
+PAIRS4 = ("xy", "xz", "yz", "xw", "yw", "zw")
 
 
-def scan_point(X, N):
-    """The spin point of the scan: x=y=z=X, n's=N, primes=X+floor(N/2)."""
-    xp = X + math.floor(N * math.cos(math.pi / 3))
-    return dict(x=X, y=X, z=X, n=N, n_p=N, n_pp=N, x_p=xp, y_p=xp, z_p=xp)
+def scan_point4(X, N):
+    """Spin point of the 4-end scan with every angle pi/3 (floor(N cos) = f)."""
+    f = math.floor(N * math.cos(math.pi / 3) + 1e-9)
+    spins = dict(x=X, y=X, z=X, w=X, k=X, e=X)
+    spins.update({f"n_{ij}": N for ij in PAIRS4})
+    spins.update(xnxy_p=X - N + f, y_p=X + f, wnxw_p=X + 2 * f - N,
+                 w_p=X + f, znzw_p=X + 2 * f - N, z_p=X + f)
+    return spins
 
 
-@pytest.mark.skipif(not os.path.exists(TREE), reason="runs/ is local data")
-@pytest.mark.parametrize("X,N", [(4, 2), (5, 2), (6, 3), (7.5, 3), (6, 5), (6, 6)])
-def test_delta_classical_norms_match_reference(ev, stats, X, N):
-    from src.api import calculate_probability, load_tree
-    from src.scan_cache import probability_parts
+@pytest.mark.skipif(not os.path.exists(TREE4), reason="runs/ is local data")
+def test_sliced_parent_norm_of_the_4_end_network(ev, stats, monkeypatch):
+    """‖n0‖ at X = 12 (peak 8.8e6 entries): forcing slicing with a cap of
+    1e6 gives the unsliced value. (The nested-loop oracle is far too slow
+    for a 15-F norm; the contraction itself is checked against it above.)
+    order_trials=1: the fixed reduction order, whose large tables are what
+    this test needs; the searched order of reduction_order.py fits the cap."""
+    from src.api import load_tree
 
-    _, nets = load_tree(TREE)
-    parts = probability_parts(calculate_probability(nets["n1xy"], nets["n2xy"]))
-    for role, part in parts:
-        if part._terms is None:
-            continue
-        spins = scan_point(X, N)
-        assert_close(
-            evaluate_terms_numeric(part._terms, spins, ev),
-            evaluate_terms_numeric_reference(part._terms, spins, ev),
-        )
-    assert stats["fallback"] == 0
+    _, nets = load_tree(TREE4)
+    n0 = nets["n0"].evaluate_symbolic(order_trials=1)
+    spins = scan_point4(12.0, 2.0)
+    unsliced = evaluate_terms_numeric(n0._terms, spins, ev)
+    assert stats["sliced"] == 0 and stats["fallback"] == 0
+    monkeypatch.setattr(se, "_CONTRACTION_MAX_ENTRIES", 1_000_000)
+    assert_close(evaluate_terms_numeric(n0._terms, spins, ev), unsliced)
+    assert stats["sliced"] > 0 and stats["fallback"] == 0

@@ -2,147 +2,285 @@
   "format_version": 1,
   "networks": [
     {
-      "id": "17025348",
+      "id": "b723b00c",
       "name": "n0",
       "parent": null,
-      "graph": "graphs/17025348.graphml",
+      "graph": "graphs/b723b00c.graphml",
       "transition": null
     },
     {
-      "id": "55039a9d",
+      "id": "698f296f",
       "name": "n1xy",
-      "parent": "17025348",
-      "graph": "graphs/55039a9d.graphml",
+      "parent": "b723b00c",
+      "graph": "graphs/698f296f.graphml",
       "transition": {
-        "added_graph": "added/55039a9d.graphml",
+        "added_graph": "added/698f296f.graphml",
         "produced_open_ends": [
-          "14",
-          "16"
+          "21",
+          "23"
         ],
         "theta_triplets": [
           [
-            "y_p-n_p+0.5",
+            "-n_yw-n_yz+y_p+0.5",
             0.5,
-            "-n_p + y_p"
+            "-n_yw - n_yz + y_p"
           ]
         ],
         "old_open_end_labels": [
-          "-n + x_p"
+          "-n_xz + xnxy_p"
         ]
       }
     },
     {
-      "id": "6fcc7730",
-      "name": "n1yz",
-      "parent": "17025348",
-      "graph": "graphs/6fcc7730.graphml",
-      "transition": {
-        "added_graph": "added/6fcc7730.graphml",
-        "produced_open_ends": [
-          "14",
-          "16"
-        ],
-        "theta_triplets": [
-          [
-            "z_p-n_pp+0.5",
-            0.5,
-            "-n_pp + z_p"
-          ]
-        ],
-        "old_open_end_labels": [
-          "-n_p + y_p"
-        ]
-      }
-    },
-    {
-      "id": "f2351144",
+      "id": "ea056e48",
       "name": "n1xz",
-      "parent": "17025348",
-      "graph": "graphs/f2351144.graphml",
+      "parent": "b723b00c",
+      "graph": "graphs/ea056e48.graphml",
       "transition": {
-        "added_graph": "added/f2351144.graphml",
+        "added_graph": "added/ea056e48.graphml",
         "produced_open_ends": [
-          "13",
-          "15"
+          "21",
+          "23"
         ],
         "theta_triplets": [
           [
-            "-n_pp+z_p+0.5",
+            "znzw_p+0.5",
             0.5,
-            "-n_pp + z_p"
+            "znzw_p"
           ]
         ],
         "old_open_end_labels": [
-          "-n + x_p"
+          "-n_xz + xnxy_p"
         ]
       }
     },
     {
-      "id": "0651a0ab",
+      "id": "6bd6d3ba",
+      "name": "n1xw",
+      "parent": "b723b00c",
+      "graph": "graphs/6bd6d3ba.graphml",
+      "transition": {
+        "added_graph": "added/6bd6d3ba.graphml",
+        "produced_open_ends": [
+          "21",
+          "23"
+        ],
+        "theta_triplets": [
+          [
+            "wnxw_p+0.5",
+            0.5,
+            "wnxw_p"
+          ]
+        ],
+        "old_open_end_labels": [
+          "-n_xz + xnxy_p"
+        ]
+      }
+    },
+    {
+      "id": "c4f307e8",
+      "name": "n1yw",
+      "parent": "b723b00c",
+      "graph": "graphs/c4f307e8.graphml",
+      "transition": {
+        "added_graph": "added/c4f307e8.graphml",
+        "produced_open_ends": [
+          "21",
+          "23"
+        ],
+        "theta_triplets": [
+          [
+            "wnxw_p+0.5",
+            0.5,
+            "wnxw_p"
+          ]
+        ],
+        "old_open_end_labels": [
+          "-n_yw - n_yz + y_p"
+        ]
+      }
+    },
+    {
+      "id": "b5285ad3",
+      "name": "n1zw",
+      "parent": "b723b00c",
+      "graph": "graphs/b5285ad3.graphml",
+      "transition": {
+        "added_graph": "added/b5285ad3.graphml",
+        "produced_open_ends": [
+          "21",
+          "23"
+        ],
+        "theta_triplets": [
+          [
+            "wnxw_p+0.5",
+            0.5,
+            "wnxw_p"
+          ]
+        ],
+        "old_open_end_labels": [
+          "znzw_p"
+        ]
+      }
+    },
+    {
+      "id": "8bcfa282",
+      "name": "n1yz",
+      "parent": "b723b00c",
+      "graph": "graphs/8bcfa282.graphml",
+      "transition": {
+        "added_graph": "added/8bcfa282.graphml",
+        "produced_open_ends": [
+          "21",
+          "23"
+        ],
+        "theta_triplets": [
+          [
+            "znzw_p+0.5",
+            0.5,
+            "znzw_p"
+          ]
+        ],
+        "old_open_end_labels": [
+          "-n_yw - n_yz + y_p"
+        ]
+      }
+    },
+    {
+      "id": "b030d6d1",
       "name": "n2xy",
-      "parent": "55039a9d",
-      "graph": "graphs/0651a0ab.graphml",
+      "parent": "698f296f",
+      "graph": "graphs/b030d6d1.graphml",
       "transition": {
-        "added_graph": "added/0651a0ab.graphml",
+        "added_graph": "added/b030d6d1.graphml",
         "produced_open_ends": [
-          "18",
-          "20"
+          "24",
+          "26"
         ],
         "theta_triplets": [
           [
-            "-n_p+y_p+1.0",
+            "-n_yw - n_yz + y_p +1.0",
             0.5,
-            "-n_p + y_p + 0.5"
+            "-n_yw - n_yz + y_p + 0.5"
           ]
         ],
         "old_open_end_labels": [
-          "-n + x_p - 0.5"
+          "-n_xz + xnxy_p - 0.5"
         ]
       }
     },
     {
-      "id": "e244c877",
-      "name": "n2yz",
-      "parent": "6fcc7730",
-      "graph": "graphs/e244c877.graphml",
-      "transition": {
-        "added_graph": "added/e244c877.graphml",
-        "produced_open_ends": [
-          "17",
-          "19"
-        ],
-        "theta_triplets": [
-          [
-            "z_p-n_pp+1.0",
-            0.5,
-            "-n_pp + z_p + 0.5"
-          ]
-        ],
-        "old_open_end_labels": [
-          "-n_p + y_p - 0.5"
-        ]
-      }
-    },
-    {
-      "id": "bf7662c5",
+      "id": "3bb17c01",
       "name": "n2xz",
-      "parent": "f2351144",
-      "graph": "graphs/bf7662c5.graphml",
+      "parent": "ea056e48",
+      "graph": "graphs/3bb17c01.graphml",
       "transition": {
-        "added_graph": "added/bf7662c5.graphml",
+        "added_graph": "added/3bb17c01.graphml",
         "produced_open_ends": [
-          "16",
-          "18"
+          "24",
+          "26"
         ],
         "theta_triplets": [
           [
-            "z_p-n_pp+1.0",
+            "znzw_p+1.0",
             0.5,
-            "-n_pp + z_p + 0.5"
+            "znzw_p + 0.5"
           ]
         ],
         "old_open_end_labels": [
-          "-n + x_p - 0.5"
+          "-n_xz + xnxy_p - 0.5"
+        ]
+      }
+    },
+    {
+      "id": "753990e7",
+      "name": "n2xw",
+      "parent": "6bd6d3ba",
+      "graph": "graphs/753990e7.graphml",
+      "transition": {
+        "added_graph": "added/753990e7.graphml",
+        "produced_open_ends": [
+          "24",
+          "26"
+        ],
+        "theta_triplets": [
+          [
+            "wnxw_p+1.0",
+            0.5,
+            "wnxw_p + 0.5"
+          ]
+        ],
+        "old_open_end_labels": [
+          "-n_xz + xnxy_p - 0.5"
+        ]
+      }
+    },
+    {
+      "id": "45bd92f1",
+      "name": "n2yw",
+      "parent": "c4f307e8",
+      "graph": "graphs/45bd92f1.graphml",
+      "transition": {
+        "added_graph": "added/45bd92f1.graphml",
+        "produced_open_ends": [
+          "24",
+          "26"
+        ],
+        "theta_triplets": [
+          [
+            "wnxw_p+1.0",
+            0.5,
+            "wnxw_p + 0.5"
+          ]
+        ],
+        "old_open_end_labels": [
+          "-n_yw - n_yz + y_p - 0.5"
+        ]
+      }
+    },
+    {
+      "id": "be6d2221",
+      "name": "n2zw",
+      "parent": "b5285ad3",
+      "graph": "graphs/be6d2221.graphml",
+      "transition": {
+        "added_graph": "added/be6d2221.graphml",
+        "produced_open_ends": [
+          "24",
+          "26"
+        ],
+        "theta_triplets": [
+          [
+            "wnxw_p+1.0",
+            0.5,
+            "wnxw_p + 0.5"
+          ]
+        ],
+        "old_open_end_labels": [
+          "znzw_p - 0.5"
+        ]
+      }
+    },
+    {
+      "id": "d41a2ff9",
+      "name": "n2yz",
+      "parent": "8bcfa282",
+      "graph": "graphs/d41a2ff9.graphml",
+      "transition": {
+        "added_graph": "added/d41a2ff9.graphml",
+        "produced_open_ends": [
+          "24",
+          "26"
+        ],
+        "theta_triplets": [
+          [
+            "znzw_p + 1.0",
+            0.5,
+            "znzw_p + 0.5"
+          ]
+        ],
+        "old_open_end_labels": [
+          "-n_yw - n_yz + y_p - 0.5"
         ]
       }
     }

@@ -56,7 +56,9 @@ from typing import Dict, List, Optional, Sequence
 _WORKER: dict = {}
 
 
-def _init_worker(payload: bytes, is_pickle: bool, max_two_j: int) -> None:
+def _init_worker(
+    payload: bytes, is_pickle: bool, max_two_j: int, log: bool = False
+) -> None:
     """Runs once in each worker: rebuild the formula, silence output."""
     from src.api import Formula
 
@@ -66,13 +68,16 @@ def _init_worker(payload: bytes, is_pickle: bool, max_two_j: int) -> None:
     else:
         _WORKER["formula"] = Formula._from_string(payload.decode())
     _WORKER["max_two_j"] = max_two_j
+    _WORKER["log"] = log  # return log|value| (scan_cache log stores)
 
 
 def _eval_chunk(keys: list) -> list:
     """Evaluate one chunk of spin tuples in a worker."""
     from src.scan_cache import evaluate_points
 
-    return evaluate_points(_WORKER["formula"], keys, _WORKER["max_two_j"])
+    return evaluate_points(
+        _WORKER["formula"], keys, _WORKER["max_two_j"], log=_WORKER.get("log", False)
+    )
 
 
 # ---------------------------------------------------------------------------
@@ -184,6 +189,7 @@ def evaluate_parallel(
     chunk: int = 10,
     n_workers: Optional[int] = None,
     mem_fraction: float = 0.7,
+    log: bool = False,
 ) -> None:
     """
     Evaluate the spin tuples `todo` in worker processes, writing each
@@ -203,7 +209,7 @@ def evaluate_parallel(
         max_workers=n,
         mp_context=get_context("spawn"),
         initializer=_init_worker,
-        initargs=(payload, is_pickle, max_two_j),
+        initargs=(payload, is_pickle, max_two_j, log),
     )
     done_points = 0
     try:

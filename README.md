@@ -102,7 +102,6 @@ If you see the success message, you're ready to go.
 from src.api import new_network, load_network
 
 # Option A: draw interactively (opens a GUI window)
-# Note: in Jupyter, run  %gui tk  in a cell first
 snet = new_network()
 
 # Option B: load from an existing .graphml file
@@ -171,7 +170,6 @@ from src.api import new_network, load_network, UnitArg
 
 # ── Option A: draw a new graph interactively ───────────────────────────────
 # Opens the graph editor GUI. Close it with S (Save & Exit).
-# Note: in Jupyter, run  %gui tk  first.
 snet = new_network()
 
 # ── Option B: load an existing .graphml file ───────────────────────────────

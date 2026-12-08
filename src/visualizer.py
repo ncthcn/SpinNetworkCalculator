@@ -37,7 +37,7 @@ Usage
 from __future__ import annotations
 
 from collections import deque
-from typing import TYPE_CHECKING, Dict, List
+from typing import TYPE_CHECKING, Dict, List, Optional
 
 if TYPE_CHECKING:
     from src.api import SpinNetwork
@@ -152,7 +152,12 @@ class TreeVisualizer:
         plt.show()
 
     @classmethod
-    def ascii_tree(cls, root: "SpinNetwork", indent: int = 0) -> str:
+    def ascii_tree(
+        cls,
+        root: "SpinNetwork",
+        indent: int = 0,
+        names: Optional[Dict[str, "SpinNetwork"]] = None,
+    ) -> str:
         """
         Return a simple ASCII representation of the genealogy tree.
 
@@ -164,6 +169,11 @@ class TreeVisualizer:
             The starting node.
         indent : int
             Internal recursion counter; leave at 0 when calling externally.
+        names : dict[str, SpinNetwork], optional
+            Human names to print next to the ids, in the same format that
+            save_tree() takes and load_tree() returns, e.g. {"n0": n0}.
+            Keys that are just the network's own id (unnamed networks
+            returned by load_tree()) are not repeated.
 
         Returns
         -------
@@ -172,19 +182,36 @@ class TreeVisualizer:
 
         Example
         -------
-            print(TreeVisualizer.ascii_tree(n1))
-            # SpinNetwork [id=a1b2c3d4, depth=0]
+            root, nets = load_tree("runs/delta_classical.tree")
+            print(TreeVisualizer.ascii_tree(root, names=nets))
+            # SpinNetwork n0 [id=a1b2c3d4, depth=0]
             # └── Transition (+1 open ends)
-            #     └── SpinNetwork [id=e5f6a7b8, depth=1]
+            #     └── SpinNetwork n1xy [id=e5f6a7b8, depth=1]
 
         Note: transitions have no cheap cached probability; use
         calculate_probability(parent, child) (src/probability.py) to compute
         it explicitly.
         """
+        # Invert {name: network} into {id: name} ONCE, here, rather than in
+        # every recursive call (which would cost O(V) per node, O(V^2) total).
+        id_to_name: Dict[str, str] = {
+            net._id: name
+            for name, net in (names or {}).items()
+            if name != net._id  # unnamed networks: key is the id itself
+        }
+        return cls._ascii_lines(root, indent, id_to_name)
+
+    @classmethod
+    def _ascii_lines(
+        cls, root: "SpinNetwork", indent: int, id_to_name: Dict[str, str]
+    ) -> str:
+        """Recursive worker of ascii_tree(): one network and its subtree."""
         prefix = "    " * indent
         connector = "└── " if indent > 0 else ""
+        name = id_to_name.get(root._id)  # None when the network has no name
+        label = f"{name} " if name else ""
         lines: List[str] = [
-            f"{prefix}{connector}SpinNetwork "
+            f"{prefix}{connector}SpinNetwork {label}"
             f"[id={root._id}, depth={root._genealogy_depth()}]"
         ]
         for t in root.children:
@@ -192,5 +219,5 @@ class TreeVisualizer:
                 f"{prefix}    └── Transition (+{len(t.produced_open_ends)} open ends)"
             )
             if t.child is not None:
-                lines.append(cls.ascii_tree(t.child, indent + 2))
+                lines.append(cls._ascii_lines(t.child, indent + 2, id_to_name))
         return "\n".join(lines)

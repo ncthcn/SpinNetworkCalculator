@@ -71,3 +71,6 @@ CLAUDE.md
 
 # Script
 Spin-Geometry-Theorem/
+# Tutorial outputs (tutorial.ipynb: genealogy tree, Part 8.V; scan cache, Part 9)
+runs/tutorial.tree/
+runs/tutorial_cache.pkl

@@ -141,6 +141,31 @@ class EvalCache:
             self.save()
         return store
 
+    def log_store_for(self, formula) -> Dict[SpinKey, float]:
+        """
+        The {spin tuple: log|value|} dict of one formula (natural log),
+        under the key "log:" + formula key.
+
+        Norms are cached as logs because they can pass float64's 1.8e308
+        (‖n2zw‖ at X = 30) while the probabilities built from them fit.
+        Every finite value already in the plain store is converted the
+        first time (log 0 = -inf), so nothing computed before is redone;
+        inf/NaN entries are not converted: they may be overflow leftovers
+        (inf, inf/inf), so they are recomputed once in log space (a truly
+        bad point then fails again and is stored as NaN here).
+        """
+        store = self.data.setdefault("log:" + formula_key(formula), {})
+        plain = self.store_for(formula)
+        moved = False
+        for key, value in plain.items():
+            if key in store or not math.isfinite(value):
+                continue
+            store[key] = math.log(abs(value)) if value else -math.inf
+            moved = True
+        if moved:
+            self.save()
+        return store
+
     def save(self) -> None:
         """
         Write to a temp file, then rename.  The rename is atomic, so an
@@ -194,9 +219,12 @@ def is_table_size_error(exc: BaseException) -> bool:
     return isinstance(exc, ValueError) and "max_two_j" in str(exc)
 
 
-def evaluate_points(formula, keys: Sequence[SpinKey], max_two_j: int) -> List[float]:
+def evaluate_points(
+    formula, keys: Sequence[SpinKey], max_two_j: int, log: bool = False
+) -> List[float]:
     """
-    Evaluate `formula` at each spin tuple, quietly.
+    Evaluate `formula` at each spin tuple, quietly.  log=True returns
+    log|value| (Formula.evaluate_batch(log=True)).
 
     One evaluate_batch call for the whole list.  If it fails, retry point
     by point so one bad point (e.g. a triangle-inequality violation) costs
@@ -207,16 +235,21 @@ def evaluate_points(formula, keys: Sequence[SpinKey], max_two_j: int) -> List[fl
     from src.api import UnitArg
 
     args_list = [[UnitArg(label, value) for label, value in key] for key in keys]
+    # `log` is passed only when asked for, so a formula-like object whose
+    # evaluate_batch has no such parameter keeps working without it.
+    extra = {"log": True} if log else {}
     with contextlib.redirect_stdout(io.StringIO()):
         try:
-            return list(formula.evaluate_batch(args_list, max_two_j=max_two_j))
+            return list(formula.evaluate_batch(args_list, max_two_j=max_two_j, **extra))
         except Exception as exc:
             if is_table_size_error(exc):
                 raise
         values = []
         for args in args_list:
             try:
-                values.append(formula.evaluate_batch([args], max_two_j=max_two_j)[0])
+                values.append(
+                    formula.evaluate_batch([args], max_two_j=max_two_j, **extra)[0]
+                )
             except Exception as exc:
                 if is_table_size_error(exc):
                     raise
@@ -241,6 +274,7 @@ def cached_evaluate(
     mem_fraction: float = 0.7,
     stats: Optional[dict] = None,
     tag: str = "",
+    log: bool = False,
 ) -> np.ndarray:
     """
     Value of `formula` at every spin dict in `points`.  Each distinct spin
@@ -251,9 +285,12 @@ def cached_evaluate(
     (src/parallel_eval.py); the results and the cache are identical.
 
     stats (optional dict) accumulates "requested", "distinct", "computed".
+
+    log=True returns and caches log|value| (natural log) instead, in its
+    own store (EvalCache.log_store_for): finite for any norm.
     """
     labels = formula_labels(formula)
-    store = cache.store_for(formula)
+    store = cache.log_store_for(formula) if log else cache.store_for(formula)
     keys = [spin_key(labels, p) for p in points]
     todo = _todo_keys(store, keys)
 
@@ -262,24 +299,62 @@ def cached_evaluate(
         stats["distinct"] = stats.get("distinct", 0) + len(set(keys))
         stats["computed"] = stats.get("computed", 0) + len(todo)
 
-    if todo:
-        two_j = max_two_j if max_two_j is not None else auto_max_two_j(todo)
+    two_j = max_two_j if max_two_j is not None else auto_max_two_j(todo or keys)
+    while todo:
         print(f"  {tag or formula_key(formula)[:8]}: {len(todo)} new "
               f"(of {len(set(keys))} distinct), max_two_j={two_j}")
-        if parallel and len(todo) > chunk:
-            from src.parallel_eval import evaluate_parallel
-
-            evaluate_parallel(formula, todo, store, cache, two_j,
-                              chunk=chunk, n_workers=n_workers,
-                              mem_fraction=mem_fraction)
-        else:
-            for start in range(0, len(todo), chunk):
-                batch = todo[start:start + chunk]
-                store.update(zip(batch, evaluate_points(formula, batch, two_j)))
-                cache.save()
-                print(f"    {start + len(batch)}/{len(todo)} done")
+        try:
+            _evaluate_into(formula, todo, store, cache, two_j, chunk, parallel,
+                           n_workers, mem_fraction, log)
+        except ValueError as exc:
+            # auto_max_two_j is a heuristic (4 x the largest input spin): in
+            # the 4-end norms an F reaches 2j = 202 with inputs ~40. When
+            # the size was chosen automatically, retry with the table the
+            # error asks for (at least double); points already stored are
+            # not redone. An explicit max_two_j is the user's: re-raise.
+            if (not is_table_size_error(exc) or max_two_j is not None
+                    or two_j >= _AUTO_TWO_J_LIMIT):
+                raise
+            two_j = min(_AUTO_TWO_J_LIMIT, max(2 * two_j, _needed_two_j(exc)))
+            print(f"    table too small, retrying with max_two_j={two_j}")
+        todo = _todo_keys(store, keys)
 
     return np.array([store[k] for k in keys], dtype=float)
+
+
+# Largest table cached_evaluate grows to on its own (wigxjpf memory grows
+# with it; measure_worker_bytes accounts for it when choosing workers).
+_AUTO_TWO_J_LIMIT = 1600
+
+
+def _needed_two_j(exc: BaseException) -> int:
+    """The largest 2j listed in a wigxjpf table-size error
+    ("argument(s) [202] (2*j) exceed ..."), rounded up to a multiple of
+    50; 0 if the message lists none."""
+    match = re.search(r"\[([\d,\s]+)\]", str(exc))
+    if not match:
+        return 0
+    largest = max(int(x) for x in match.group(1).split(",") if x.strip())
+    return -(-largest // 50) * 50  # ceiling division
+
+
+def _evaluate_into(formula, todo, store, cache, two_j, chunk, parallel,
+                   n_workers, mem_fraction, log) -> None:
+    """Evaluate `todo` into `store`, saving the cache after every chunk
+    (serially, or in worker processes)."""
+    if parallel and len(todo) > chunk:
+        from src.parallel_eval import evaluate_parallel
+
+        evaluate_parallel(formula, todo, store, cache, two_j,
+                          chunk=chunk, n_workers=n_workers,
+                          mem_fraction=mem_fraction, log=log)
+        return
+    for start in range(0, len(todo), chunk):
+        batch = todo[start:start + chunk]
+        values = evaluate_points(formula, batch, two_j, log=log)
+        store.update(zip(batch, values))
+        cache.save()
+        print(f"    {start + len(batch)}/{len(todo)} done")
 
 
 # ---------------------------------------------------------------------------
@@ -328,17 +403,25 @@ def cached_probability(
 
     Probability-level entries already in the cache (from the first
     notebook version) are used first; only missing points go through the
-    parts.  Each part is evaluated as an absolute value (evaluate_batch
-    applies abs), which is safe because |a·b/(c·d)| = |a|·|b|/(|c|·|d|).
-    The combined probabilities are stored too, so the next lookup is one
-    dict access.
+    parts.  Each part is evaluated and cached as log|value| (cached_evaluate
+    with log=True): a norm can pass float64's 1.8e308 while P fits, so
+        P = exp(log num + log extra - log den - log den_extra)
+    exponentiates only the final, small number.  Dropping signs is safe
+    because |a·b/(c·d)| = |a|·|b|/(|c|·|d|).  The combined probabilities
+    are stored too (as plain floats), so the next lookup is one dict
+    access.
 
     kwargs are passed to cached_evaluate (chunk, max_two_j, n_workers, ...).
     """
     labels = formula_labels(formula)
     prob_store = cache.store_for(formula)
     keys = [spin_key(labels, p) for p in points]
-    missing = _todo_keys(prob_store, keys)
+    # A probability is in [0, 1]: a cached inf/NaN is a leftover of the
+    # float-overflow era (norms past 1.8e308), so it is recomputed, from
+    # the norms' log stores, where it costs nothing for cached norms.
+    missing = list(dict.fromkeys(
+        k for k in keys if not math.isfinite(prob_store.get(k, math.nan))
+    ))
     stats: dict = {}
 
     if missing:
@@ -353,12 +436,15 @@ def cached_probability(
         for role, part in probability_parts(formula):
             values[role] = cached_evaluate(
                 part, missing_points, cache, parallel=parallel,
-                stats=stats, tag=role, **kwargs,
+                stats=stats, tag=role, log=True, **kwargs,
             )
-        num = values.get("num", 1.0) * values.get("extra", 1.0)
-        den = values.get("den", 1.0) * values.get("den_extra", 1.0)
-        with np.errstate(divide="ignore", invalid="ignore"):
-            prob = np.where(den == 0.0, 0.0, num / np.where(den == 0.0, 1.0, den))
+        # Logs: a missing part is 1, i.e. log 0.0.
+        log_num = values.get("num", 0.0) + values.get("extra", 0.0)
+        log_den = values.get("den", 0.0) + values.get("den_extra", 0.0)
+        # A zero denominator (log = -inf) means a forbidden state: P = 0.
+        # np.where evaluates both branches, hence the errstate guard.
+        with np.errstate(invalid="ignore", over="ignore"):
+            prob = np.where(np.isneginf(log_den), 0.0, np.exp(log_num - log_den))
         prob_store.update(zip(missing, (float(v) for v in np.atleast_1d(prob))))
         cache.save()
 

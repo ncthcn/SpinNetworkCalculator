@@ -22,6 +22,8 @@ worker processes started with "spawn" must be able to import its class to
 unpickle it.
 """
 
+import math
+
 from src.api import UnitArg
 
 
@@ -46,7 +48,7 @@ class FakeFormula:
     def get_args(self):
         return [UnitArg("x", None), UnitArg("y", None)]
 
-    def evaluate_batch(self, args_list, max_two_j=200, backend="auto"):
+    def evaluate_batch(self, args_list, max_two_j=200, backend="auto", log=False):
         out = []
         for args in args_list:
             v = {a.label: a.value for a in args}
@@ -55,5 +57,7 @@ class FakeFormula:
             if v["x"] in self.fail_on:
                 raise ValueError("triangle inequality violated")
             self.calls.append((v["x"], v["y"]))
-            out.append(v["x"] + 10 * v["y"])
+            value = v["x"] + 10 * v["y"]
+            # log=True: log|value| like Formula.evaluate_batch(log=True)
+            out.append((math.log(abs(value)) if value else -math.inf) if log else value)
         return out
